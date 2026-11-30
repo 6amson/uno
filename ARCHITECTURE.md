@@ -60,24 +60,29 @@ src/
 │   ├── mod.rs
 │   ├── repository.rs   — Repository. All SQL queries: payments, idempotency_keys,
 │   │                   inflight, state_history. Batch queries for recovery sweeps.
+│   │                   Provides `complete_payment_operation` for atomic post-bank writes.
 │   └── migrations/
 │       ├── 0001_init.sql            — payments, state_history, idempotency_keys,
 │       │                            inflight tables
 │       ├── 0002_idempotency_status.sql — status column on idempotency_keys
 │       ├── 0003_idempotency_payment_link.sql — payment_id, order_id, started_at
 │       │                            on idempotency_keys
-│       └── 0005_authorized_at.sql   — authorized_at column on payments
+│       ├── 0004_payment_state_enum.sql — payment_state PostgreSQL enum type
+│       ├── 0005_authorized_at.sql   — authorized_at column on payments
+│       └── 0006_inflight_operation.sql — operation and bank_key columns on inflight
 └── services/
     ├── mod.rs
     ├── payment_service.rs   — Core business logic. Authorize, capture, void, refund.
-    │                          Idempotency check/reserve/complete flow.
+    │                          Client idempotency check, internal bank key generation,
+    │                          atomic post-bank transaction completion.
     ├── idempotency.rs       — IdempotencyLayer. Atomic key reservation via
     │                          INSERT ... ON CONFLICT DO NOTHING. Poll-for-complete
     │                          for concurrent retries. Memory cache (LRU-ish eviction)
     │                          with Postgres as source of truth.
     └── recovery.rs          — RecoveryWorker. Background loop. Recovers stuck
-    │                          inflight payments, stranded processing idempotency
-    │                          keys, and stale authorized payments (TTL void sweep).
+    │                          inflight payments via deterministic bank replay,
+    │                          stranded processing idempotency keys, and stale
+    │                          authorized payments (TTL void sweep).
     │                          Runs every N seconds (default 30s).
 └── api/
     ├── handlers.rs        — Axum route handlers. JSON request/response.
@@ -92,12 +97,12 @@ src/
 ### Authorize
 
 ```
-Client → POST /payments/authorize (JSON body, Idempotency-Key header)
+Client → POST /payments/authorize (JSON body, optional Idempotency-Key header)
   │
   ▼
 PaymentService::authorize
   │
-  ├─► IdempotencyLayer::check_or_reserve(key, order_id, amount, last_four)
+  ├─► Client Idempotency: IdempotencyLayer::check_or_reserve(client_key, order_id, amount, last_four)
   │     ├─ Memory cache hit (completed, not expired) → Replay cached response
   │     ├─ Memory cache miss → Postgres INSERT ... ON CONFLICT DO NOTHING
   │     │     ├─ Won race → Reserved → proceed
@@ -107,25 +112,34 @@ PaymentService::authorize
   │
   ├─ If Reserved:
   │     ├─ INSERT payments (state=PENDING, bank_reference=NULL)
-  │     ├─ claim_inflight_upsert(id) — mark inflight before bank call
-  │     ├─ BankClient::authorize(...) → bank
-  │     │     ├─ Success → update_state(PENDING → AUTHORIZED, bank_reference)
-  │     │     │     ├─ set_authorized_at(id, now) — TTL tracking
-  │     │     │     ├─ complete_idempotency(key, payment_id, response_body)
-  │     │     │     ├─ clear_inflight(id)
+  │     ├─ Generate internal bank_key = Uuid::new_v4()
+  │     ├─ claim_inflight_upsert(id, "authorize", bank_key) — record operation & bank key
+  │     ├─ BankClient::authorize(..., bank_key) → bank API
+  │     │     ├─ Success → complete_payment_operation(...) [BEGIN TX]
+  │     │     │     ├─ UPDATE payments SET state='AUTHORIZED', bank_reference=auth_id
+  │     │     │     ├─ INSERT state_history
+  │     │     │     ├─ UPDATE payments SET authorized_at=now
+  │     │     │     ├─ UPDATE idempotency_keys SET status='completed', response_body=...
+  │     │     │     ├─ DELETE FROM inflight WHERE payment_id=id
+  │     │     │     └─ [COMMIT TX]
+  │     │     │     └─ populate_cache(client_key, hash, response_body)
   │     │     │     └─ Return Payment(Authorized)
-  │     │     └─ BankError → delete_idempotency_key(key) + clear_inflight(id)
+  │     │     └─ BankError → delete_idempotency_key(client_key) + clear_inflight(id)
   │     │           → Return GatewayError::Bank (500 to client)
-  │     │
-  │     └─ Clear inflight
   │
   └─ Return JSON response to client
 ```
 
 ### Capture / Void / Refund
 
-Same pattern: idempotency check/reserve → state machine guard → bank call → state
-transition → complete idempotency → clear inflight.
+Same unified pattern:
+1. Client idempotency check/reserve (if key provided).
+2. State machine guard (`StateMachine::allowed`).
+3. Generate fresh internal `bank_key = Uuid::new_v4()`.
+4. `claim_inflight_upsert(id, operation, bank_key)`.
+5. Call bank with `bank_key`.
+6. Atomic post-bank transaction: `complete_payment_operation` (state transition, audit row, complete client idempotency key, delete inflight marker).
+7. Populate memory cache for client replays.
 
 **Capture** guard: `AUTHORIZED → CAPTURED`, plus authorization TTL check (7 days).
 **Void** guard: `AUTHORIZED → VOIDED`.
@@ -137,6 +151,21 @@ transition → complete idempotency → clear inflight.
 Retries (client-side, load balancer, or network) can hit the gateway multiple
 times for the same logical payment. Without idempotency, each retry creates a new
 payment and debits the customer multiple times.
+
+Furthermore, if the gateway blindly forwards the client's idempotency key to the
+bank, two problems arise:
+1. **The client key is optional**: If omitted, bank calls would have no idempotency key,
+   making recovery replays impossible without risking duplicate bank actions.
+2. **Key scope leakage**: Internal retries/replays should be decoupled from client request lifecycles.
+
+### Dual-Key Architecture
+
+Uno cleanly separates client-facing and bank-facing idempotency:
+
+| Key | Issuer | Storage | Purpose | Required? |
+|---|---|---|---|---|
+| **Client Key** | Merchant / Client | `idempotency_keys` table | Gateway-level deduplication and response caching | Optional |
+| **Bank Key** | Gateway (internal UUID) | `inflight` table (`bank_key`) | Bank-level deduplication and safe crash recovery replay | **Always generated** |
 
 ### Solution: Atomic Key Reservation
 
@@ -167,20 +196,36 @@ the bank but not yet written the response body would leave the key in limbo.
 Retries would either block forever or create duplicate payments. The `status`
 column lets the recovery worker distinguish "in progress" from "done".
 
-### Race Condition Handling
+### Atomic Post-Bank Commit & Crash Windows
 
-Two concurrent requests with the same key:
-- Winner: creates payment, calls bank, completes key.
-- Loser: polls until winner completes, then replays cached response.
-- No duplicate bank calls, no duplicate payments.
+Previously, database updates after a bank call were performed sequentially across
+separate database roundtrips (`update_state` → `complete_idempotency` → `clear_inflight`),
+creating failure windows where a crash could leave state inconsistent.
 
-### Crash Windows
+All post-bank modifications are now merged into a **single atomic transaction**
+via `Repository::complete_payment_operation`:
+```sql
+BEGIN;
+  -- 1. Advance state & check optimistic lock
+  UPDATE payments SET state = $2, bank_reference = $3, updated_at = NOW() WHERE id = $1 AND state = $4;
+  -- 2. Append immutable audit history
+  INSERT INTO state_history (id, payment_id, from_state, to_state, bank_reference, created_at) VALUES (...);
+  -- 3. Set authorized_at (if authorize)
+  UPDATE payments SET authorized_at = $2 WHERE id = $1;
+  -- 4. Mark client idempotency key completed (if key supplied)
+  UPDATE idempotency_keys SET response_body = $2, status = 'completed', payment_id = $3 WHERE key = $1;
+  -- 5. Delete in-flight marker
+  DELETE FROM inflight WHERE payment_id = $1;
+COMMIT;
+```
 
-| Crash point | State | Recovery |
-|-------------|-------|----------|
-| After reserve, before bank call | `processing`, payment `PENDING`, inflight set | Recovery voids/invalidates, key stays `processing` → retry creates new payment |
-| After bank call, before `complete_idempotency` | `processing`, payment `AUTHORIZED`, inflight cleared | Key stranded `processing`. Recovery `reconcile_stale_idempotency_keys` sees terminal payment, marks key `completed` with cached response. Retry replays. |
-| After `complete_idempotency`, before `clear_inflight` | `completed`, payment `AUTHORIZED`, inflight set | Recovery sees inflight + `AUTHORIZED`, voids at bank, transitions to `VOIDED`. |
+This reduces the post-bank crash window to a single clean binary:
+
+| Crash point | State in DB | Recovery Action |
+|-------------|-------------|-----------------|
+| Before bank call | Inflight set (`operation`, `bank_key`), payment unchanged | Recovery sees stuck inflight marker, replays or clears marker safely |
+| During bank call / Before DB commit | Payment unchanged, inflight marker intact with `bank_key` | Recovery re-issues the bank operation with `bank_key`. The bank deduplicates and returns the original result; recovery then commits the atomic transaction. |
+| After DB commit | Payment updated, idempotency completed, inflight cleared | Request succeeded completely; client retry immediately gets cached response. |
 
 ## 5. State Machine
 
@@ -207,23 +252,25 @@ All other transitions return `GatewayError::InvalidTransition`.
 ```sql
 payment_id UUID PRIMARY KEY REFERENCES payments(id),
 started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-attempt INT NOT NULL DEFAULT 1
+attempt INT NOT NULL DEFAULT 1,
+operation TEXT,  -- 'authorize' | 'capture' | 'void' | 'refund'
+bank_key TEXT    -- internal bank idempotency UUID
 ```
 
-Set via `claim_inflight_upsert(id)` before every bank call. Cleared via
-`clear_inflight(id)` after the bank call completes (success or failure).
+Set via `claim_inflight_upsert(id, operation, bank_key)` before every bank call.
+Cleared automatically during `complete_payment_operation` or error handlers.
 
 `RecoveryWorker` runs every 30 seconds (configurable via `Duration`):
 
 1. `list_stuck(300)` — payments with inflight marker older than 5 minutes,
    state `PENDING` or `AUTHORIZED`.
 2. Atomically claim each via `claim_inflight(id)` (UPDATE attempt counter).
-3. Per payment:
-   - `PENDING` → can't re-authorize (no full card details stored). Leave for
-     manual intervention. Clear inflight.
-   - `AUTHORIZED` → try `bank.void(...)`. If success → `VOIDED`. If bank error,
-     leave `AUTHORIZED` (bank may not have the auth either). Clear inflight.
-   - Terminal states → clear inflight.
+3. **Deterministic Replay via Bank Deduplication**:
+   - `PENDING` → can't re-authorize (no full card details stored). Logged for review; inflight marker cleared.
+   - `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates. If success, apply atomic `complete_payment_operation` to transition to `CAPTURED`.
+   - `AUTHORIZED` + `operation="void"` → replay `bank.void(..., bank_key)`. Bank deduplicates. If success, transition to `VOIDED`.
+   - `CAPTURED` + `operation="refund"` → replay `bank.refund(..., bank_key)`. Bank deduplicates. If success, transition to `REFUNDED`.
+   - Terminal or unrecognized states → clear inflight marker.
 4. `reconcile_stale_idempotency_keys()` — find `processing` idempotency keys
    older than 5 minutes, in batches of 100. If linked payment is terminal,
    mark key `completed` with serialized payment. If `PENDING` or missing,
@@ -252,7 +299,7 @@ the bank would have already released the hold.
 - Base URL configurable via `BANK_URL` env (default `http://localhost:8787`).
 - Endpoints: `/api/v1/authorizations`, `/api/v1/captures`, `/api/v1/voids`,
   `/api/v1/refunds`.
-- All POST endpoints require `Idempotency-Key` header (forwarded from gateway).
+- All POST endpoints require `Idempotency-Key` header (generated internally by gateway as a UUID for bank deduplication).
 - Retry logic: HTTP 5xx or 408 → transient, retry with exponential backoff
   (100ms, 200ms, 400ms, up to 4 attempts). HTTP 4xx → permanent, no retry.
 - Bank responses are parsed into typed structs (`AuthorizeResponse`,
@@ -269,7 +316,7 @@ order_id TEXT NOT NULL,
 customer_id TEXT NOT NULL,
 amount_cents BIGINT NOT NULL,
 currency TEXT NOT NULL DEFAULT 'USD',
-state TEXT NOT NULL DEFAULT 'PENDING',  -- payment_state enum
+state payment_state NOT NULL DEFAULT 'PENDING',  -- payment_state enum
 bank_reference TEXT,
 last_four TEXT,
 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -296,7 +343,9 @@ started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 ```sql
 payment_id UUID PRIMARY KEY REFERENCES payments(id),
 started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-attempt INT NOT NULL DEFAULT 1
+attempt INT NOT NULL DEFAULT 1,
+operation TEXT,  -- 'authorize' | 'capture' | 'void' | 'refund'
+bank_key TEXT    -- internal bank idempotency UUID
 ```
 
 ### Indexes

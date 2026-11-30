@@ -8,13 +8,21 @@ This payment gateway sits between an order service and a mock bank API on port 8
 
 The gateway enforces its own state machine (`PENDING → AUTHORIZED → CAPTURED → REFUNDED`, plus `AUTHORIZED → VOIDED`) in pure Rust (`domain/state.rs`), independent of what the bank returns. This is the central tradeoff: we reject any transition the gateway deems illegal even if the bank would allow it. The bank is treated as an untrusted external system that may retry, duplicate, or partially succeed requests. By making the gateway's state machine the source of truth, a buggy or compromised bank cannot corrupt our ledger. The cost is that legitimate bank behavior we haven't anticipated (for example, a bank allowing recapture of a voided payment) is rejected by us, which can cause mismatches requiring manual reconciliation.
 
-## Idempotency keys
+## Idempotency keys: client vs. bank separation
 
-Every mutating API call accepts an optional idempotency key. On receipt, the gateway checks whether the key has already been used; if so, it replays the stored response without touching the bank. This makes duplicate retries safe after network timeouts. The tradeoff is storage and lookup overhead for every request, plus the risk of key collision if callers reuse keys for genuinely different requests. We mitigate the latter by hashing the request body and rejecting a key reuse with a different hash (`IdempotencyConflict`). Keys are persisted in Postgres, so idempotency survives restarts, at the cost of an extra row write per mutation.
+Every mutating API call accepts an optional client idempotency key. On receipt, the gateway checks whether the key has already been used; if so, it replays the stored response without touching the bank. We mitigate collision risk by hashing canonical request fields and rejecting a key reuse with a different hash (`IdempotencyConflict`). Keys are persisted in Postgres, so idempotency survives restarts, at the cost of an extra row write per mutation.
 
-## In-flight records and recovery
+Crucially, the gateway decouples client-facing keys from bank-facing keys. Rather than blindly forwarding the client's key to the bank, the gateway always generates a fresh internal UUID for every bank call and stores it in the `inflight` table. This is a deliberate tradeoff:
+1. It guarantees that bank calls are always idempotent even when callers omit the client key.
+2. It allows background recovery sweeps to safely replay calls to the bank and rely on bank-side deduplication without risking double-charges or relying on the client's original HTTP request.
 
-Before each bank call, the gateway writes an "in-flight" marker (payment id, attempt count, started-at) to Postgres. If the process crashes or a bank call times out, the marker remains. A background recovery worker (`services/recovery.rs`) polls for markers older than a threshold and attempts to resolve each stuck payment by re-reading the current state and re-issuing the bank call idempotently. Tradeoff: recovery is eventually consistent, not immediate. A payment can sit in an intermediate state (for example, authorized at the bank but still `PENDING` in our DB) until the next recovery sweep. Sweep interval trades latency of recovery against DB load. We chose a short default interval because payment correctness matters more than polling cost.
+## In-flight records, atomic transactions, and recovery
+
+Before each bank call, the gateway writes an "in-flight" marker (`payment_id`, `attempt`, `started_at`, `operation`, `bank_key`) to Postgres. After the bank responds, all subsequent writes (updating state, appending state history, setting `authorized_at`, completing client idempotency, and clearing `inflight`) are committed in a single atomic database transaction via `Repository::complete_payment_operation`.
+
+This eliminates partial failure windows where a payment transitioned in state but failed to clear inflight or complete idempotency. If the system crashes mid-operation, the inflight marker survives. The background recovery worker (`services/recovery.rs`) polls for stuck markers older than 5 minutes and resolves them deterministically by replaying the recorded operation (`capture`, `void`, `refund`) against the bank with the saved `bank_key`.
+
+Tradeoff: recovery is eventually consistent, not immediate. A payment can sit in an intermediate state until the next recovery sweep. Sweep interval trades latency of recovery against DB load. We chose a short default interval (30s) because payment correctness matters more than polling cost.
 
 ## Retry vs. stop
 
