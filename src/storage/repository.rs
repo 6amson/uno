@@ -4,6 +4,22 @@ use crate::domain::models::{Payment, StateHistory, PaymentState};
 use crate::domain::errors::GatewayError;
 use chrono::{DateTime, Utc};
 
+/// A minimal view of a payment joined with its inflight row, returned by
+/// `list_stuck`.  Contains only the fields the recovery worker needs so we
+/// avoid selecting full card / PII columns unnecessarily.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct StuckPayment {
+    pub id: Uuid,
+    pub state: PaymentState,
+    pub bank_reference: Option<String>,
+    pub amount_cents: i64,
+    /// Which bank operation was in progress ('authorize','capture','void','refund').
+    pub operation: Option<String>,
+    /// The internal bank idempotency key the gateway sent on the original call.
+    /// Always present for payments created after migration 0006.
+    pub bank_key: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Repository {
     pool: PgPool,
@@ -144,6 +160,7 @@ impl Repository {
 
     /// Standalone history record (kept for callers that want to append history
     /// without a state change, e.g. recording a bank callback).
+    #[allow(dead_code)]
     pub async fn record_history(&self, history: &StateHistory) -> Result<(), GatewayError> {
         sqlx::query(
             r#"
@@ -164,10 +181,17 @@ impl Repository {
     }
 
     /// Find payments mid-bank-call that may be stuck after a crash or timeout.
-    pub async fn list_stuck(&self, older_than_seconds: i64) -> Result<Vec<Payment>, GatewayError> {
-        let rows = sqlx::query_as::<_, Payment>(
+    /// Returns a lightweight `StuckPayment` that includes the inflight operation
+    /// and bank_key so the recovery worker can replay the correct bank call.
+    pub async fn list_stuck(&self, older_than_seconds: i64) -> Result<Vec<StuckPayment>, GatewayError> {
+        let rows = sqlx::query_as::<_, StuckPayment>(
             r#"
-            SELECT p.*
+            SELECT p.id,
+                   p.state,
+                   p.amount_cents,
+                   p.bank_reference,
+                   i.operation,
+                   i.bank_key
             FROM payments p
             JOIN inflight i ON p.id = i.payment_id
             WHERE i.started_at < NOW() - ($1 * interval '1 second')
@@ -201,15 +225,31 @@ impl Repository {
     }
 
     /// Upsert an in-flight marker before a bank call.
-    pub async fn claim_inflight_upsert(&self, id: Uuid) -> Result<(), GatewayError> {
+    ///
+    /// `operation` names the bank call in progress ('authorize', 'capture', 'void', 'refund').
+    /// `bank_key` is the UUID the gateway generated and sent to the bank as its
+    /// `Idempotency-Key` header — stored here so the recovery worker can replay
+    /// the exact same call and let the bank deduplicate it.
+    pub async fn claim_inflight_upsert(
+        &self,
+        id: Uuid,
+        operation: &str,
+        bank_key: &str,
+    ) -> Result<(), GatewayError> {
         sqlx::query(
             r#"
-            INSERT INTO inflight (payment_id, started_at, attempt)
-            VALUES ($1, NOW(), 1)
-            ON CONFLICT (payment_id) DO UPDATE SET attempt = inflight.attempt + 1, started_at = NOW()
+            INSERT INTO inflight (payment_id, started_at, attempt, operation, bank_key)
+            VALUES ($1, NOW(), 1, $2, $3)
+            ON CONFLICT (payment_id) DO UPDATE
+                SET attempt    = inflight.attempt + 1,
+                    started_at = NOW(),
+                    operation  = $2,
+                    bank_key   = $3
             "#,
         )
         .bind(id)
+        .bind(operation)
+        .bind(bank_key)
         .execute(&self.pool)
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?;
@@ -226,6 +266,111 @@ impl Repository {
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Atomically commit all post-bank-call writes in a single transaction:
+    ///
+    /// 1. Advance the payment state (with optimistic `from` guard) and append
+    ///    a `state_history` row.
+    /// 2. Optionally set `authorized_at` (authorize operation only).
+    /// 3. Optionally mark the client idempotency key 'completed' with the
+    ///    serialised payment as the response body.
+    /// 4. Delete the inflight marker.
+    ///
+    /// Returns the updated `Payment` and, when a client key was present, the
+    /// serialised response body so the caller can populate the in-memory cache.
+    ///
+    /// If the process crashes before the commit the inflight marker survives,
+    /// and the recovery worker can replay the bank call safely using the stored
+    /// `bank_key`.
+    pub async fn complete_payment_operation(
+        &self,
+        payment_id: Uuid,
+        from: Option<PaymentState>,
+        to: PaymentState,
+        bank_reference: Option<String>,
+        client_idempotency_key: Option<&str>,
+        authorized_at: Option<DateTime<Utc>>,
+    ) -> Result<(Payment, Option<String>), GatewayError> {
+        let mut tx = self.pool.begin().await
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+
+        // 1. Update payment state.
+        let updated = match from {
+            Some(from_state) => {
+                sqlx::query_as::<_, Payment>(
+                    r#"
+                    UPDATE payments
+                    SET state = $2, bank_reference = $3, updated_at = NOW()
+                    WHERE id = $1 AND state = $4
+                    RETURNING *
+                    "#,
+                )
+                .bind(payment_id).bind(to).bind(&bank_reference).bind(from_state)
+                .fetch_one(&mut *tx).await
+                .map_err(|e| GatewayError::Storage(e.to_string()))?
+            }
+            None => {
+                sqlx::query_as::<_, Payment>(
+                    r#"
+                    UPDATE payments
+                    SET state = $2, bank_reference = $3, updated_at = NOW()
+                    WHERE id = $1
+                    RETURNING *
+                    "#,
+                )
+                .bind(payment_id).bind(to).bind(&bank_reference)
+                .fetch_one(&mut *tx).await
+                .map_err(|e| GatewayError::Storage(e.to_string()))?
+            }
+        };
+
+        // 2. Append audit row.
+        sqlx::query(
+            r#"
+            INSERT INTO state_history (id, payment_id, from_state, to_state, bank_reference, created_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            "#,
+        )
+        .bind(Uuid::new_v4()).bind(payment_id).bind(from).bind(to).bind(&bank_reference)
+        .execute(&mut *tx).await
+        .map_err(|e| GatewayError::Storage(e.to_string()))?;
+
+        // 3. Set authorized_at (authorize operation only).
+        if let Some(ts) = authorized_at {
+            sqlx::query("UPDATE payments SET authorized_at = $2 WHERE id = $1")
+                .bind(payment_id).bind(ts)
+                .execute(&mut *tx).await
+                .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        }
+
+        // 4. Complete the client idempotency key if one was provided.
+        let response_body = if let Some(key) = client_idempotency_key {
+            let body = serde_json::to_string(&updated)
+                .map_err(|e| GatewayError::Internal(format!("serialize: {}", e)))?;
+            sqlx::query(
+                r#"
+                UPDATE idempotency_keys
+                SET response_body = $2, status = 'completed', payment_id = $3
+                WHERE key = $1 AND status = 'processing'
+                "#,
+            )
+            .bind(key).bind(&body).bind(payment_id)
+            .execute(&mut *tx).await
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+            Some(body)
+        } else {
+            None
+        };
+
+        // 5. Clear the inflight marker.
+        sqlx::query("DELETE FROM inflight WHERE payment_id = $1")
+            .bind(payment_id)
+            .execute(&mut *tx).await
+            .map_err(|e| GatewayError::Storage(e.to_string()))?;
+
+        tx.commit().await.map_err(|e| GatewayError::Storage(e.to_string()))?;
+        Ok((updated, response_body))
     }
 
     /// Look up an idempotency key. Returns (request_hash, response_body, status)
@@ -346,6 +491,7 @@ impl Repository {
     }
 
     /// Set the authorized_at timestamp on a payment.
+    #[allow(dead_code)]
     pub async fn set_authorized_at(
         &self,
         id: Uuid,

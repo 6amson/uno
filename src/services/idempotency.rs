@@ -150,6 +150,7 @@ impl IdempotencyLayer {
 
     /// Persist the completed response to Postgres first (source of truth), then
     /// write-through to memory. Call this after the request has been fully processed.
+    #[allow(dead_code)]
     pub async fn complete(
         &self,
         key: &str,
@@ -167,6 +168,19 @@ impl IdempotencyLayer {
         self.evict_if_full().await;
         self.cache.lock().await.insert(key.to_string(), entry);
         Ok(())
+    }
+
+    /// Populate the in-memory cache after the DB write has already been committed
+    /// inside a transaction by `Repository::complete_payment_operation`.
+    /// Call this immediately after that transaction succeeds.
+    pub async fn populate_cache(&self, key: &str, request_hash: &str, response_body: &str) {
+        let entry = CacheEntry {
+            request_hash: request_hash.to_string(),
+            response_body: response_body.to_string(),
+            expires_at: Self::now_seconds() + self.ttl_seconds,
+        };
+        self.evict_if_full().await;
+        self.cache.lock().await.insert(key.to_string(), entry);
     }
 }
 

@@ -29,6 +29,7 @@ pub struct Payment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[allow(dead_code)]
 pub struct StateHistory {
     pub id: Uuid,
     pub payment_id: Uuid,

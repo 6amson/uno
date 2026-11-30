@@ -42,8 +42,8 @@ pub struct PaymentSummary {
 
 pub async fn authorize(
     State(state): State<AppState>,
-    Json(req): Json<AuthorizeRequest>,
     headers: HeaderMap,
+    Json(req): Json<AuthorizeRequest>,
 ) -> Result<Json<AuthorizeResponse>, (StatusCode, Json<ErrorResponse>)> {
     let card_token = CardToken {
         card_number: req.card_number,

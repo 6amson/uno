@@ -5,13 +5,11 @@ mod services;
 mod api;
 
 use sqlx::PgPool;
-use crate::api::router::{AppState, router, run, spawn_recovery};
+use crate::api::router::{AppState, run, spawn_recovery};
 use crate::services::payment_service::PaymentService;
-use crate::services::recovery::RecoveryWorker;
 use crate::bank::client::BankClient;
 use crate::storage::repository::Repository;
 use crate::services::idempotency::IdempotencyLayer;
-use crate::domain::models::CardToken;
 use std::net::SocketAddr;
 use std::time::Duration;
 

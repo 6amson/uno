@@ -24,6 +24,7 @@ impl StateMachine {
     }
 
     /// Applies a transition, returning an error if it is illegal.
+    #[allow(dead_code)]
     pub fn transition(from: PaymentState, to: PaymentState) -> Result<PaymentState, GatewayError> {
         if Self::allowed(from, to) {
             Ok(to)
