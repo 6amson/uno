@@ -1,13 +1,26 @@
 use axum::{Json, extract::{State, Path}, http::{HeaderMap, StatusCode}};
 use serde::{Deserialize, Serialize};
 use crate::api::router::AppState;
-use crate::domain::models::CardToken;
+use crate::domain::errors::GatewayError;
+use crate::domain::models::{CardToken, Payment};
 use uuid::Uuid;
 use tracing::error;
 
 #[derive(Serialize)]
 pub struct ErrorResponse {
     pub error: String,
+}
+
+fn gateway_err_to_http(context: &str, err: GatewayError) -> (StatusCode, Json<ErrorResponse>) {
+    let status = match &err {
+        GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
+        GatewayError::InvalidTransition { .. } | GatewayError::Validation(_) => StatusCode::BAD_REQUEST,
+        GatewayError::IdempotencyConflict => StatusCode::CONFLICT,
+        GatewayError::Bank(_) => StatusCode::BAD_GATEWAY,
+        GatewayError::Storage(_) | GatewayError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    error!("{context}: {err}");
+    (status, Json(ErrorResponse { error: err.to_string() }))
 }
 
 #[derive(Deserialize)]
@@ -40,6 +53,21 @@ pub struct PaymentSummary {
     pub last_four: Option<String>,
 }
 
+impl From<Payment> for PaymentSummary {
+    fn from(p: Payment) -> Self {
+        Self {
+            payment_id: p.id.to_string(),
+            order_id: p.order_id,
+            customer_id: p.customer_id,
+            amount_cents: p.amount_cents,
+            currency: p.currency,
+            state: format!("{:?}", p.state),
+            bank_reference: p.bank_reference,
+            last_four: p.last_four,
+        }
+    }
+}
+
 pub async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -61,10 +89,7 @@ pub async fn authorize(
         req.amount_cents,
         card_token,
         idempotency_key,
-    ).await.map_err(|e| {
-        error!("authorize failed: {e}");
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-    })?;
+    ).await.map_err(|e| gateway_err_to_http("authorize failed", e))?;
 
     Ok(Json(AuthorizeResponse {
         payment_id: payment.id.to_string(),
@@ -87,10 +112,7 @@ pub async fn capture(
     let idempotency_key = idempotency_key_from_headers(&headers);
     state.service.capture(payment_id, idempotency_key).await
         .map(|_| StatusCode::OK)
-        .map_err(|e| {
-            error!("capture failed for payment {}: {e}", payment_id);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-        })
+        .map_err(|e| gateway_err_to_http(&format!("capture failed for payment {}", payment_id), e))
 }
 
 pub async fn void_payment(
@@ -101,10 +123,7 @@ pub async fn void_payment(
     let idempotency_key = idempotency_key_from_headers(&headers);
     state.service.void(payment_id, idempotency_key).await
         .map(|_| StatusCode::OK)
-        .map_err(|e| {
-            error!("void failed for payment {}: {e}", payment_id);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-        })
+        .map_err(|e| gateway_err_to_http(&format!("void failed for payment {}", payment_id), e))
 }
 
 pub async fn refund(
@@ -115,10 +134,7 @@ pub async fn refund(
     let idempotency_key = idempotency_key_from_headers(&headers);
     state.service.refund(payment_id, idempotency_key).await
         .map(|_| StatusCode::OK)
-        .map_err(|e| {
-            error!("refund failed for payment {}: {e}", payment_id);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-        })
+        .map_err(|e| gateway_err_to_http(&format!("refund failed for payment {}", payment_id), e))
 }
 
 pub async fn get_payment(
@@ -126,22 +142,10 @@ pub async fn get_payment(
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<PaymentSummary>, (StatusCode, Json<ErrorResponse>)> {
     let payment = state.service.get(payment_id).await
-        .map_err(|e| {
-            error!("get_payment failed for {}: {e}", payment_id);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-        })?
+        .map_err(|e| gateway_err_to_http(&format!("get_payment failed for {}", payment_id), e))?
         .ok_or((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "not found".into() })))?;
 
-    Ok(Json(PaymentSummary {
-        payment_id: payment.id.to_string(),
-        order_id: payment.order_id,
-        customer_id: payment.customer_id,
-        amount_cents: payment.amount_cents,
-        currency: payment.currency,
-        state: format!("{:?}", payment.state),
-        bank_reference: payment.bank_reference,
-        last_four: payment.last_four,
-    }))
+    Ok(Json(payment.into()))
 }
 
 pub async fn get_by_order(
@@ -149,22 +153,10 @@ pub async fn get_by_order(
     Path(order_id): Path<String>,
 ) -> Result<Json<PaymentSummary>, (StatusCode, Json<ErrorResponse>)> {
     let payment = state.service.get_by_order(&order_id).await
-        .map_err(|e| {
-            error!("get_by_order failed for {}: {e}", order_id);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-        })?
+        .map_err(|e| gateway_err_to_http(&format!("get_by_order failed for {}", order_id), e))?
         .ok_or((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "not found".into() })))?;
 
-    Ok(Json(PaymentSummary {
-        payment_id: payment.id.to_string(),
-        order_id: payment.order_id,
-        customer_id: payment.customer_id,
-        amount_cents: payment.amount_cents,
-        currency: payment.currency,
-        state: format!("{:?}", payment.state),
-        bank_reference: payment.bank_reference,
-        last_four: payment.last_four,
-    }))
+    Ok(Json(payment.into()))
 }
 
 pub async fn list_by_customer(
@@ -172,21 +164,9 @@ pub async fn list_by_customer(
     Path(customer_id): Path<String>,
 ) -> Result<Json<Vec<PaymentSummary>>, (StatusCode, Json<ErrorResponse>)> {
     let payments = state.service.list_by_customer(&customer_id).await
-        .map_err(|e| {
-            error!("list_by_customer failed for {}: {e}", customer_id);
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() }))
-        })?;
+        .map_err(|e| gateway_err_to_http(&format!("list_by_customer failed for {}", customer_id), e))?;
 
-    Ok(Json(payments.into_iter().map(|p| PaymentSummary {
-        payment_id: p.id.to_string(),
-        order_id: p.order_id,
-        customer_id: p.customer_id,
-        amount_cents: p.amount_cents,
-        currency: p.currency,
-        state: format!("{:?}", p.state),
-        bank_reference: p.bank_reference,
-        last_four: p.last_four,
-    }).collect()))
+    Ok(Json(payments.into_iter().map(Into::into).collect()))
 }
 
 /// Serve the OpenAPI JSON specification.
@@ -215,6 +195,17 @@ pub async fn openapi_spec() -> Json<serde_json::Value> {
                 "post": {
                     "tags": ["payments"],
                     "summary": "Authorize a payment",
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": false,
+                            "schema": {
+                                "type": "string"
+                            },
+                            "description": "Idempotency key for idempotent requests"
+                        }
+                    ],
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -490,8 +481,7 @@ pub async fn openapi_spec() -> Json<serde_json::Value> {
                         "cvv": { "type": "string", "description": "Card CVV", "example": "123" },
                         "card_last_four": { "type": "string", "description": "Last four digits", "example": "1111" },
                         "card_expiry_month": { "type": "integer", "description": "Expiry month", "example": 12 },
-                        "card_expiry_year": { "type": "integer", "description": "Expiry year", "example": 2026 },
-                        "idempotency_key": { "type": "string", "description": "Idempotency key (optional)" }
+                        "card_expiry_year": { "type": "integer", "description": "Expiry year", "example": 2026 }
                     }
                 },
                 "AuthorizeResponse": {

@@ -7,6 +7,14 @@ use crate::services::idempotency::{IdempotencyLayer, IdempotencyOutcome};
 use uuid::Uuid;
 use chrono::Utc;
 
+/// Maximum age of an authorization before capture is rejected locally (7 days).
+pub const AUTH_TTL_SECONDS: i64 = 604_800;
+
+enum PreparedTransition {
+    Replay(Payment),
+    Proceed { payment: Payment, bank_ref: String },
+}
+
 #[derive(Clone)]
 pub struct PaymentService {
     pub repo: Repository,
@@ -31,11 +39,12 @@ impl PaymentService {
         card_token: CardToken,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
+        let id = Uuid::new_v4();
+
         // ── Client-facing idempotency check ──────────────────────────────────
-        // Uses the caller's key to deduplicate at the gateway level.
         if let Some(key) = &idempotency_key {
             match self.idempotency.check_or_reserve(
-                key, &order_id, amount_cents, &card_token.last_four,
+                key, "authorize", &order_id, amount_cents, &card_token.last_four, Some(id),
             ).await? {
                 IdempotencyOutcome::Replay(response_body) => {
                     let replay: Payment = serde_json::from_str(&response_body)
@@ -47,7 +56,6 @@ impl PaymentService {
         }
 
         // ── Write PENDING receipt (source of truth) ───────────────────────
-        let id = Uuid::new_v4();
         let now = Utc::now();
         let payment = Payment {
             id,
@@ -62,14 +70,21 @@ impl PaymentService {
             updated_at: now,
             authorized_at: None,
         };
-        self.repo.create_payment(&payment).await?;
+        if let Err(e) = self.repo.create_payment(&payment).await {
+            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+            return Err(e);
+        }
 
         // ── Generate internal bank key and mark in-flight ─────────────────
-        // A fresh UUID is always generated — independent of whether the client
-        // sent an idempotency key — so the recovery worker can always replay
-        // the bank call and let the bank deduplicate it.
         let bank_key = Uuid::new_v4().to_string();
-        self.repo.claim_inflight_upsert(id, "authorize", &bank_key).await?;
+        if let Err(e) = self
+            .repo
+            .claim_inflight_upsert(id, "authorize", &bank_key, idempotency_key.as_deref())
+            .await
+        {
+            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+            return Err(e);
+        }
 
         // ── Call bank (using our internal key, not the client's) ──────────
         let bank_resp = self.bank.authorize(
@@ -86,37 +101,20 @@ impl PaymentService {
         let bank_resp = match bank_resp {
             Ok(r) => r,
             Err(e) => {
-                // Bank call failed: clean up the idempotency reservation so a
-                // safe retry can proceed, then surface the error.
-                if let Some(key) = &idempotency_key {
-                    let _ = self.repo.delete_idempotency_key(key).await;
-                }
-                let _ = self.repo.clear_inflight(id).await;
+                self.cleanup_failed_bank_call(id, idempotency_key.as_deref()).await;
                 return Err(GatewayError::Bank(e.to_string()));
             }
         };
 
-        // ── Atomic post-bank transaction ──────────────────────────────────
-        // Commits state update, state_history, authorized_at, client
-        // idempotency key completion, and inflight clear in one shot.
-        let (updated, response_body) = self.repo.complete_payment_operation(
-            id,
+        self.commit_operation(
+            &payment,
             Some(PaymentState::Pending),
             PaymentState::Authorized,
-            Some(bank_resp.authorization_id.clone()),
+            Some(bank_resp.authorization_id),
             idempotency_key.as_deref(),
-            Some(now), // set authorized_at so the stale-auth sweep can find it
-        ).await?;
-
-        // ── Populate in-memory idempotency cache (DB already committed) ───
-        if let (Some(key), Some(body)) = (&idempotency_key, &response_body) {
-            let request_hash = IdempotencyLayer::hash_request(
-                &order_id, amount_cents, &card_token.last_four,
-            );
-            self.idempotency.populate_cache(key, &request_hash, body).await;
-        }
-
-        Ok(updated)
+            Some(now),
+            "authorize",
+        ).await
     }
 
     /// Capture an authorized payment.
@@ -125,83 +123,44 @@ impl PaymentService {
         payment_id: Uuid,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
-        // ── Client-facing idempotency check ──────────────────────────────
-        // We need the payment to build the request hash, so fetch it first
-        // only when a client key is present.
-        let payment_for_hash = if idempotency_key.is_some() {
-            self.repo.get_payment(payment_id).await?
-        } else {
-            None
+        let (payment, bank_ref) = match self
+            .prepare_transition(payment_id, idempotency_key.as_deref(), "capture", PaymentState::Captured, true)
+            .await?
+        {
+            PreparedTransition::Replay(p) => return Ok(p),
+            PreparedTransition::Proceed { payment, bank_ref } => (payment, bank_ref),
         };
-        if let Some(p) = payment_for_hash.as_ref() {
-            if let Some(key) = idempotency_key.as_ref() {
-                match self.idempotency.check_or_reserve(
-                    key, &p.order_id, p.amount_cents, p.last_four.as_deref().unwrap_or(""),
-                ).await? {
-                    IdempotencyOutcome::Replay(response_body) => {
-                        let replay: Payment = serde_json::from_str(&response_body)
-                            .map_err(|e| GatewayError::Internal(format!("bad cached response: {}", e)))?;
-                        return Ok(replay);
-                    }
-                    IdempotencyOutcome::Reserved => {}
-                }
-            }
-        }
-
-        let payment = self.repo.get_payment(payment_id).await?
-            .ok_or_else(|| GatewayError::NotFound(payment_id.to_string()))?;
-
-        if !StateMachine::allowed(payment.state, PaymentState::Captured) {
-            return Err(GatewayError::InvalidTransition {
-                from: format!("{:?}", payment.state),
-                to: "Captured".to_string(),
-            });
-        }
-
-        let bank_ref = payment.bank_reference.ok_or_else(|| GatewayError::Internal(
-            "no bank reference for authorized payment".into()
-        ))?;
 
         let bank_key = Uuid::new_v4().to_string();
-        self.repo.claim_inflight_upsert(payment_id, "capture", &bank_key).await?;
+        if let Err(e) = self
+            .repo
+            .claim_inflight_upsert(payment_id, "capture", &bank_key, idempotency_key.as_deref())
+            .await
+        {
+            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+            return Err(e);
+        }
 
-        let bank_resp = self.bank.capture(
-            CaptureRequest {
-                authorization_id: bank_ref.clone(),
-                amount: payment.amount_cents,
-            },
+        let bank_resp = match self.bank.capture(
+            CaptureRequest { authorization_id: bank_ref, amount: payment.amount_cents },
             Some(&bank_key),
-        ).await;
-
-        let bank_resp = match bank_resp {
+        ).await {
             Ok(r) => r,
             Err(e) => {
-                if let Some(key) = &idempotency_key {
-                    let _ = self.repo.delete_idempotency_key(key).await;
-                }
-                let _ = self.repo.clear_inflight(payment_id).await;
+                self.cleanup_failed_bank_call(payment_id, idempotency_key.as_deref()).await;
                 return Err(GatewayError::Bank(e.to_string()));
             }
         };
 
-        let (updated, response_body) = self.repo.complete_payment_operation(
-            payment_id,
+        self.commit_operation(
+            &payment,
             Some(PaymentState::Authorized),
             PaymentState::Captured,
-            Some(bank_resp.capture_id.clone()),
+            Some(bank_resp.capture_id),
             idempotency_key.as_deref(),
-            None, // authorized_at unchanged
-        ).await?;
-
-        if let (Some(key), Some(body)) = (&idempotency_key, &response_body) {
-            let request_hash = IdempotencyLayer::hash_request(
-                &payment.order_id, payment.amount_cents,
-                payment.last_four.as_deref().unwrap_or(""),
-            );
-            self.idempotency.populate_cache(key, &request_hash, body).await;
-        }
-
-        Ok(updated)
+            None,
+            "capture",
+        ).await
     }
 
     /// Void an authorized payment.
@@ -210,77 +169,44 @@ impl PaymentService {
         payment_id: Uuid,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
-        let payment_for_hash = if idempotency_key.is_some() {
-            self.repo.get_payment(payment_id).await?
-        } else {
-            None
+        let (payment, bank_ref) = match self
+            .prepare_transition(payment_id, idempotency_key.as_deref(), "void", PaymentState::Voided, false)
+            .await?
+        {
+            PreparedTransition::Replay(p) => return Ok(p),
+            PreparedTransition::Proceed { payment, bank_ref } => (payment, bank_ref),
         };
-        if let Some(p) = payment_for_hash.as_ref() {
-            if let Some(key) = idempotency_key.as_ref() {
-                match self.idempotency.check_or_reserve(
-                    key, &p.order_id, p.amount_cents, p.last_four.as_deref().unwrap_or(""),
-                ).await? {
-                    IdempotencyOutcome::Replay(response_body) => {
-                        let replay: Payment = serde_json::from_str(&response_body)
-                            .map_err(|e| GatewayError::Internal(format!("bad cached response: {}", e)))?;
-                        return Ok(replay);
-                    }
-                    IdempotencyOutcome::Reserved => {}
-                }
-            }
-        }
-
-        let payment = self.repo.get_payment(payment_id).await?
-            .ok_or_else(|| GatewayError::NotFound(payment_id.to_string()))?;
-
-        if !StateMachine::allowed(payment.state, PaymentState::Voided) {
-            return Err(GatewayError::InvalidTransition {
-                from: format!("{:?}", payment.state),
-                to: "Voided".to_string(),
-            });
-        }
-
-        let bank_ref = payment.bank_reference.ok_or_else(|| GatewayError::Internal(
-            "no bank reference for authorized payment".into()
-        ))?;
 
         let bank_key = Uuid::new_v4().to_string();
-        self.repo.claim_inflight_upsert(payment_id, "void", &bank_key).await?;
+        if let Err(e) = self
+            .repo
+            .claim_inflight_upsert(payment_id, "void", &bank_key, idempotency_key.as_deref())
+            .await
+        {
+            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+            return Err(e);
+        }
 
-        let bank_resp = self.bank.void(
-            VoidRequest { authorization_id: bank_ref.clone() },
+        let bank_resp = match self.bank.void(
+            VoidRequest { authorization_id: bank_ref },
             Some(&bank_key),
-        ).await;
-
-        let bank_resp = match bank_resp {
+        ).await {
             Ok(r) => r,
             Err(e) => {
-                if let Some(key) = &idempotency_key {
-                    let _ = self.repo.delete_idempotency_key(key).await;
-                }
-                let _ = self.repo.clear_inflight(payment_id).await;
+                self.cleanup_failed_bank_call(payment_id, idempotency_key.as_deref()).await;
                 return Err(GatewayError::Bank(e.to_string()));
             }
         };
 
-        let (updated, response_body) = self.repo.complete_payment_operation(
-            payment_id,
+        self.commit_operation(
+            &payment,
             Some(PaymentState::Authorized),
             PaymentState::Voided,
-            Some(bank_resp.void_id.clone()),
+            Some(bank_resp.void_id),
             idempotency_key.as_deref(),
             None,
-        ).await?;
-
-        if let (Some(key), Some(body)) = (&idempotency_key, &response_body) {
-            let request_hash = IdempotencyLayer::hash_request(
-                &payment.order_id, payment.amount_cents,
-                payment.last_four.as_deref().unwrap_or(""),
-            );
-            self.idempotency.populate_cache(key, &request_hash, body).await;
-        }
-
-        Ok(updated)
+            "void",
+        ).await
     }
 
     /// Refund a captured payment.
@@ -289,80 +215,149 @@ impl PaymentService {
         payment_id: Uuid,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
-        let payment_for_hash = if idempotency_key.is_some() {
-            self.repo.get_payment(payment_id).await?
-        } else {
-            None
+        let (payment, bank_ref) = match self
+            .prepare_transition(payment_id, idempotency_key.as_deref(), "refund", PaymentState::Refunded, false)
+            .await?
+        {
+            PreparedTransition::Replay(p) => return Ok(p),
+            PreparedTransition::Proceed { payment, bank_ref } => (payment, bank_ref),
         };
-        if let Some(p) = payment_for_hash.as_ref() {
-            if let Some(key) = idempotency_key.as_ref() {
-                match self.idempotency.check_or_reserve(
-                    key, &p.order_id, p.amount_cents, p.last_four.as_deref().unwrap_or(""),
-                ).await? {
-                    IdempotencyOutcome::Replay(response_body) => {
-                        let replay: Payment = serde_json::from_str(&response_body)
-                            .map_err(|e| GatewayError::Internal(format!("bad cached response: {}", e)))?;
-                        return Ok(replay);
-                    }
-                    IdempotencyOutcome::Reserved => {}
-                }
-            }
-        }
-
-        let payment = self.repo.get_payment(payment_id).await?
-            .ok_or_else(|| GatewayError::NotFound(payment_id.to_string()))?;
-
-        if !StateMachine::allowed(payment.state, PaymentState::Refunded) {
-            return Err(GatewayError::InvalidTransition {
-                from: format!("{:?}", payment.state),
-                to: "Refunded".to_string(),
-            });
-        }
-
-        let bank_ref = payment.bank_reference.ok_or_else(|| GatewayError::Internal(
-            "no bank reference for captured payment".into()
-        ))?;
 
         let bank_key = Uuid::new_v4().to_string();
-        self.repo.claim_inflight_upsert(payment_id, "refund", &bank_key).await?;
+        if let Err(e) = self
+            .repo
+            .claim_inflight_upsert(payment_id, "refund", &bank_key, idempotency_key.as_deref())
+            .await
+        {
+            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+            return Err(e);
+        }
 
-        let bank_resp = self.bank.refund(
-            RefundRequest {
-                capture_id: bank_ref.clone(),
-                amount: payment.amount_cents,
-            },
+        let bank_resp = match self.bank.refund(
+            RefundRequest { capture_id: bank_ref, amount: payment.amount_cents },
             Some(&bank_key),
-        ).await;
-
-        let bank_resp = match bank_resp {
+        ).await {
             Ok(r) => r,
             Err(e) => {
-                if let Some(key) = &idempotency_key {
-                    let _ = self.repo.delete_idempotency_key(key).await;
-                }
-                let _ = self.repo.clear_inflight(payment_id).await;
+                self.cleanup_failed_bank_call(payment_id, idempotency_key.as_deref()).await;
                 return Err(GatewayError::Bank(e.to_string()));
             }
         };
 
-        let (updated, response_body) = self.repo.complete_payment_operation(
-            payment_id,
+        self.commit_operation(
+            &payment,
             Some(PaymentState::Captured),
             PaymentState::Refunded,
-            Some(bank_resp.refund_id.clone()),
+            Some(bank_resp.refund_id),
             idempotency_key.as_deref(),
             None,
+            "refund",
+        ).await
+    }
+
+    /// Fetch the payment once, enforce client idempotency, verify state-machine
+    /// legality (and authorization TTL when capturing), and return its bank ref.
+    /// Cleans up any newly reserved idempotency key if pre-bank checks fail.
+    async fn prepare_transition(
+        &self,
+        payment_id: Uuid,
+        idempotency_key: Option<&str>,
+        operation: &str,
+        target_state: PaymentState,
+        enforce_auth_ttl: bool,
+    ) -> Result<PreparedTransition, GatewayError> {
+        let payment = self.repo.get_payment(payment_id).await?
+            .ok_or_else(|| GatewayError::NotFound(payment_id.to_string()))?;
+
+        if let Some(key) = idempotency_key {
+            match self.idempotency.check_or_reserve(
+                key,
+                operation,
+                &payment.order_id,
+                payment.amount_cents,
+                payment.last_four.as_deref().unwrap_or(""),
+                Some(payment.id),
+            ).await? {
+                IdempotencyOutcome::Replay(response_body) => {
+                    let replay: Payment = serde_json::from_str(&response_body)
+                        .map_err(|e| GatewayError::Internal(format!("bad cached response: {}", e)))?;
+                    return Ok(PreparedTransition::Replay(replay));
+                }
+                IdempotencyOutcome::Reserved => {}
+            }
+        }
+
+        if !StateMachine::allowed(payment.state, target_state) {
+            self.cleanup_reserved_key(idempotency_key).await;
+            return Err(GatewayError::InvalidTransition {
+                from: format!("{:?}", payment.state),
+                to: format!("{:?}", target_state),
+            });
+        }
+
+        if enforce_auth_ttl {
+            if let Some(auth_at) = payment.authorized_at {
+                if Utc::now().signed_duration_since(auth_at).num_seconds() > AUTH_TTL_SECONDS {
+                    self.cleanup_reserved_key(idempotency_key).await;
+                    return Err(GatewayError::Bank("authorization expired (exceeded 7-day TTL)".into()));
+                }
+            }
+        }
+
+        let bank_ref = match payment.bank_reference.clone() {
+            Some(r) => r,
+            None => {
+                self.cleanup_reserved_key(idempotency_key).await;
+                return Err(GatewayError::Internal(
+                    format!("no bank reference for {} payment", operation),
+                ));
+            }
+        };
+
+        Ok(PreparedTransition::Proceed { payment, bank_ref })
+    }
+
+    async fn commit_operation(
+        &self,
+        payment: &Payment,
+        from: Option<PaymentState>,
+        to: PaymentState,
+        bank_reference: Option<String>,
+        idempotency_key: Option<&str>,
+        authorized_at: Option<chrono::DateTime<Utc>>,
+        operation: &str,
+    ) -> Result<Payment, GatewayError> {
+        let (updated, response_body) = self.repo.complete_payment_operation(
+            payment.id,
+            from,
+            to,
+            bank_reference,
+            idempotency_key,
+            authorized_at,
         ).await?;
 
-        if let (Some(key), Some(body)) = (&idempotency_key, &response_body) {
+        if let (Some(key), Some(body)) = (idempotency_key, &response_body) {
             let request_hash = IdempotencyLayer::hash_request(
-                &payment.order_id, payment.amount_cents,
+                operation,
+                &payment.order_id,
+                payment.amount_cents,
                 payment.last_four.as_deref().unwrap_or(""),
             );
             self.idempotency.populate_cache(key, &request_hash, body).await;
         }
 
         Ok(updated)
+    }
+
+    async fn cleanup_reserved_key(&self, idempotency_key: Option<&str>) {
+        if let Some(key) = idempotency_key {
+            let _ = self.repo.delete_idempotency_key(key).await;
+        }
+    }
+
+    async fn cleanup_failed_bank_call(&self, payment_id: Uuid, idempotency_key: Option<&str>) {
+        self.cleanup_reserved_key(idempotency_key).await;
+        let _ = self.repo.clear_inflight(payment_id).await;
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<Payment>, GatewayError> {

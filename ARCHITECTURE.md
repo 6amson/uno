@@ -69,7 +69,10 @@ src/
 │       │                            on idempotency_keys
 │       ├── 0004_payment_state_enum.sql — payment_state PostgreSQL enum type
 │       ├── 0005_authorized_at.sql   — authorized_at column on payments
-│       └── 0006_inflight_operation.sql — operation and bank_key columns on inflight
+│       ├── 0006_inflight_operation.sql — operation and bank_key columns on inflight
+│       └── 0007_idempotency_operation_and_inflight_lease.sql — operation on
+│                                    idempotency_keys; locked_until & client_key
+│                                    on inflight
 └── services/
     ├── mod.rs
     ├── payment_service.rs   — Core business logic. Authorize, capture, void, refund.
@@ -253,31 +256,35 @@ All other transitions return `GatewayError::InvalidTransition`.
 payment_id UUID PRIMARY KEY REFERENCES payments(id),
 started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 attempt INT NOT NULL DEFAULT 1,
-operation TEXT,  -- 'authorize' | 'capture' | 'void' | 'refund'
-bank_key TEXT    -- internal bank idempotency UUID
+operation TEXT,       -- 'authorize' | 'capture' | 'void' | 'refund'
+bank_key TEXT,        -- internal bank idempotency UUID
+locked_until TIMESTAMPTZ, -- lease expiry for concurrent worker exclusion
+client_key TEXT       -- optional client Idempotency-Key for atomic recovery completion
 ```
 
-Set via `claim_inflight_upsert(id, operation, bank_key)` before every bank call.
+Set via `claim_inflight_upsert(id, operation, bank_key, client_key)` before every bank call.
 Cleared automatically during `complete_payment_operation` or error handlers.
 
 `RecoveryWorker` runs every 30 seconds (configurable via `Duration`):
 
-1. `list_stuck(300)` — payments with inflight marker older than 5 minutes,
-   state `PENDING` or `AUTHORIZED`.
-2. Atomically claim each via `claim_inflight(id)` (UPDATE attempt counter).
+1. `list_stuck(300)` — payments in any state with an inflight marker older than 5 minutes
+   and no active lease (`locked_until IS NULL OR locked_until < NOW()`).
+2. Atomically acquire a 60s lease via `claim_inflight(id, 60)` (`WHERE locked_until IS NULL OR locked_until < NOW()`).
 3. **Deterministic Replay via Bank Deduplication**:
-   - `PENDING` → can't re-authorize (no full card details stored). Logged for review; inflight marker cleared.
-   - `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates. If success, apply atomic `complete_payment_operation` to transition to `CAPTURED`.
+   - `PENDING` → can't re-authorize (no full card details stored). Logged with `bank_key` for review; inflight marker cleared.
+   - `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates. If success, apply atomic `complete_payment_operation` (including `client_key` if set) to transition to `CAPTURED`.
    - `AUTHORIZED` + `operation="void"` → replay `bank.void(..., bank_key)`. Bank deduplicates. If success, transition to `VOIDED`.
    - `CAPTURED` + `operation="refund"` → replay `bank.refund(..., bank_key)`. Bank deduplicates. If success, transition to `REFUNDED`.
    - Terminal or unrecognized states → clear inflight marker.
 4. `reconcile_stale_idempotency_keys()` — find `processing` idempotency keys
-   older than 5 minutes, in batches of 100. If linked payment is terminal,
-   mark key `completed` with serialized payment. If `PENDING` or missing,
-   delete the key (safe retry).
+   older than 5 minutes, in batches of 100. Verifies whether the key's `operation`
+   actually reached its target state on the linked payment: if so, marks the key
+   `completed` with serialized payment; otherwise deletes the key so a safe retry
+   can proceed.
 5. `reconcile_stale_authorized_payments()` — find `AUTHORIZED` payments older
    than 7 days (`authorized_at < NOW() - 7d`), in batches of 100. Attempt bank
-   void. On success → `VOIDED`. On bank error → log and leave for next sweep.
+   void with a fresh internal UUID key. On success → `VOIDED` via `complete_payment_operation`.
+   On bank error → log and leave for next sweep.
 
 ## 7. Authorization Expiry
 
@@ -336,7 +343,8 @@ response_body TEXT NULL,
 status TEXT NOT NULL DEFAULT 'processing',  -- 'processing' | 'completed'
 payment_id UUID REFERENCES payments(id),
 order_id TEXT,
-started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+operation TEXT                              -- 'authorize' | 'capture' | 'void' | 'refund'
 ```
 
 ### `inflight`
@@ -344,8 +352,10 @@ started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 payment_id UUID PRIMARY KEY REFERENCES payments(id),
 started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 attempt INT NOT NULL DEFAULT 1,
-operation TEXT,  -- 'authorize' | 'capture' | 'void' | 'refund'
-bank_key TEXT    -- internal bank idempotency UUID
+operation TEXT,          -- 'authorize' | 'capture' | 'void' | 'refund'
+bank_key TEXT,           -- internal bank idempotency UUID
+locked_until TIMESTAMPTZ,-- recovery worker lease expiry
+client_key TEXT          -- optional client Idempotency-Key
 ```
 
 ### Indexes

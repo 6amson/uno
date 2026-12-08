@@ -18,6 +18,8 @@ pub struct StuckPayment {
     /// The internal bank idempotency key the gateway sent on the original call.
     /// Always present for payments created after migration 0006.
     pub bank_key: Option<String>,
+    /// Optional client Idempotency-Key header associated with the in-flight request.
+    pub client_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -67,9 +69,11 @@ impl Repository {
         Ok(row)
     }
 
-    /// Lookup by the order service's own order ID.
+    /// Lookup by the order service's own order ID (newest first if retries created earlier rows).
     pub async fn get_by_order(&self, order_id: &str) -> Result<Option<Payment>, GatewayError> {
-        let row = sqlx::query_as::<_, Payment>("SELECT * FROM payments WHERE order_id = $1")
+        let row = sqlx::query_as::<_, Payment>(
+            "SELECT * FROM payments WHERE order_id = $1 ORDER BY created_at DESC LIMIT 1"
+        )
             .bind(order_id)
             .fetch_optional(&self.pool)
             .await
@@ -94,6 +98,7 @@ impl Repository {
     /// If `from` is `Some`, the update only applies when the current DB state matches,
     /// preventing two workers from transitioning the same payment simultaneously.
     /// Always appends a row to `state_history` for the audit trail.
+    #[allow(dead_code)]
     pub async fn update_state(
         &self,
         id: Uuid,
@@ -181,8 +186,9 @@ impl Repository {
     }
 
     /// Find payments mid-bank-call that may be stuck after a crash or timeout.
-    /// Returns a lightweight `StuckPayment` that includes the inflight operation
-    /// and bank_key so the recovery worker can replay the correct bank call.
+    /// Returns a lightweight `StuckPayment` that includes the inflight operation,
+    /// bank_key, and optional client_key so the recovery worker can replay the
+    /// correct bank call and skip rows actively leased by another worker.
     pub async fn list_stuck(&self, older_than_seconds: i64) -> Result<Vec<StuckPayment>, GatewayError> {
         let rows = sqlx::query_as::<_, StuckPayment>(
             r#"
@@ -191,11 +197,12 @@ impl Repository {
                    p.amount_cents,
                    p.bank_reference,
                    i.operation,
-                   i.bank_key
+                   i.bank_key,
+                   i.client_key
             FROM payments p
             JOIN inflight i ON p.id = i.payment_id
             WHERE i.started_at < NOW() - ($1 * interval '1 second')
-              AND p.state IN ('PENDING', 'AUTHORIZED')
+              AND (i.locked_until IS NULL OR i.locked_until < NOW())
             "#,
         )
         .bind(older_than_seconds)
@@ -205,18 +212,21 @@ impl Repository {
         Ok(rows)
     }
 
-    /// Atomically mark a stuck payment as under recovery so concurrent workers
-    /// skip it. Returns true if this worker won the claim.
-    pub async fn claim_inflight(&self, id: Uuid) -> Result<bool, GatewayError> {
+    /// Atomically acquire a time-bounded recovery lease on a stuck payment so
+    /// concurrent workers skip it. Returns true if this worker won the claim.
+    pub async fn claim_inflight(&self, id: Uuid, lease_seconds: i64) -> Result<bool, GatewayError> {
         let claimed = sqlx::query(
             r#"
             UPDATE inflight
-            SET attempt = attempt + 1
+            SET attempt      = attempt + 1,
+                locked_until = NOW() + ($2 * interval '1 second')
             WHERE payment_id = $1
+              AND (locked_until IS NULL OR locked_until < NOW())
             RETURNING payment_id
             "#,
         )
         .bind(id)
+        .bind(lease_seconds)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?
@@ -230,26 +240,32 @@ impl Repository {
     /// `bank_key` is the UUID the gateway generated and sent to the bank as its
     /// `Idempotency-Key` header — stored here so the recovery worker can replay
     /// the exact same call and let the bank deduplicate it.
+    /// `client_key` is the optional client `Idempotency-Key` so recovery can
+    /// mark it completed atomically if it finishes the operation.
     pub async fn claim_inflight_upsert(
         &self,
         id: Uuid,
         operation: &str,
         bank_key: &str,
+        client_key: Option<&str>,
     ) -> Result<(), GatewayError> {
         sqlx::query(
             r#"
-            INSERT INTO inflight (payment_id, started_at, attempt, operation, bank_key)
-            VALUES ($1, NOW(), 1, $2, $3)
+            INSERT INTO inflight (payment_id, started_at, attempt, operation, bank_key, client_key, locked_until)
+            VALUES ($1, NOW(), 1, $2, $3, $4, NULL)
             ON CONFLICT (payment_id) DO UPDATE
-                SET attempt    = inflight.attempt + 1,
-                    started_at = NOW(),
-                    operation  = $2,
-                    bank_key   = $3
+                SET attempt      = inflight.attempt + 1,
+                    started_at   = NOW(),
+                    operation    = $2,
+                    bank_key     = $3,
+                    client_key   = $4,
+                    locked_until = NULL
             "#,
         )
         .bind(id)
         .bind(operation)
         .bind(bank_key)
+        .bind(client_key)
         .execute(&self.pool)
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?;
@@ -396,17 +412,21 @@ impl Repository {
         key: &str,
         request_hash: &str,
         order_id: &str,
+        operation: &str,
+        payment_id: Option<Uuid>,
     ) -> Result<bool, GatewayError> {
         let inserted = sqlx::query(
             r#"
-            INSERT INTO idempotency_keys (key, request_hash, response_body, status, order_id)
-            VALUES ($1, $2, NULL, 'processing', $3)
+            INSERT INTO idempotency_keys (key, request_hash, response_body, status, order_id, operation, payment_id)
+            VALUES ($1, $2, NULL, 'processing', $3, $4, $5)
             ON CONFLICT (key) DO NOTHING
             "#,
         )
         .bind(key)
         .bind(request_hash)
         .bind(order_id)
+        .bind(operation)
+        .bind(payment_id)
         .execute(&self.pool)
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?
@@ -441,15 +461,15 @@ impl Repository {
     }
 
     /// Find idempotency keys stuck in 'processing' beyond the TTL, in batches.
-    /// Returns (key, payment_id, order_id, request_hash, started_at).
+    /// Returns (key, payment_id, order_id, request_hash, started_at, operation).
     pub async fn list_stale_processing_keys(
         &self,
         older_than_seconds: i64,
         limit: i64,
-    ) -> Result<Vec<(String, Option<Uuid>, Option<String>, String, DateTime<Utc>)>, GatewayError> {
-        let rows = sqlx::query_as::<_, (String, Option<Uuid>, Option<String>, String, DateTime<Utc>)>(
+    ) -> Result<Vec<(String, Option<Uuid>, Option<String>, String, DateTime<Utc>, Option<String>)>, GatewayError> {
+        let rows = sqlx::query_as::<_, (String, Option<Uuid>, Option<String>, String, DateTime<Utc>, Option<String>)>(
             r#"
-            SELECT key, payment_id, order_id, request_hash, started_at
+            SELECT key, payment_id, order_id, request_hash, started_at, operation
             FROM idempotency_keys
             WHERE status = 'processing'
               AND started_at < NOW() - ($1 * interval '1 second')

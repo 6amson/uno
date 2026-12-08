@@ -3,6 +3,9 @@ use crate::bank::client::{BankClient, BankError, CaptureRequest, VoidRequest, Re
 use crate::domain::models::PaymentState;
 use crate::domain::errors::GatewayError;
 use std::time::Duration;
+use uuid::Uuid;
+
+const RECOVERY_LEASE_SECONDS: i64 = 60;
 
 pub struct RecoveryWorker {
     repo: Repository,
@@ -29,9 +32,9 @@ impl RecoveryWorker {
         let stuck = self.repo.list_stuck(300).await?; // stuck for > 5 minutes
 
         for payment in stuck {
-            let claimed = self.repo.claim_inflight(payment.id).await?;
+            let claimed = self.repo.claim_inflight(payment.id, RECOVERY_LEASE_SECONDS).await?;
             if !claimed {
-                continue; // another worker already handling it
+                continue; // another worker holds an active lease
             }
             self.recover_single(&payment).await;
         }
@@ -52,28 +55,21 @@ impl RecoveryWorker {
     async fn recover_single(&self, payment: &StuckPayment) {
         match payment.state {
             PaymentState::Pending => {
-                // authorize may have crashed before the bank call or before the
-                // commit.  We can't re-authorize without card details, and if
-                // the bank_key is present we can probe whether the charge went
-                // through — but authorize is idempotent at the bank, so we
-                // leave PENDING and let the client retry (or operations team
-                // investigate).
+                // authorize crashed before completing. We can't re-authorize
+                // without card details, so log the bank_key for manual
+                // reconciliation and clear the inflight marker.
                 tracing::warn!(
-                    "payment {} stuck in PENDING (operation={:?}), cannot re-authorize without card details",
-                    payment.id, payment.operation
+                    "payment {} stuck in PENDING (operation={:?}, bank_key={:?}), cannot re-authorize without card details",
+                    payment.id, payment.operation, payment.bank_key
                 );
                 let _ = self.repo.clear_inflight(payment.id).await;
             }
 
             PaymentState::Authorized => {
-                // The payment reached AUTHORIZED before the crash.  The
-                // inflight operation tells us what was being attempted next.
                 match payment.operation.as_deref() {
                     Some("capture") => self.replay_capture(payment).await,
                     Some("void")    => self.replay_void(payment).await,
                     _ => {
-                        // No operation recorded (pre-migration row) or unexpected
-                        // value: safe to clear the marker and leave AUTHORIZED.
                         tracing::warn!(
                             "payment {} AUTHORIZED with unknown operation {:?}, clearing inflight",
                             payment.id, payment.operation
@@ -103,40 +99,52 @@ impl RecoveryWorker {
         }
     }
 
-    async fn replay_capture(&self, payment: &StuckPayment) {
+    async fn extract_replay_keys<'a>(&self, payment: &'a StuckPayment, label: &str) -> Option<(&'a str, String)> {
         let bank_key = match payment.bank_key.as_deref() {
             Some(k) => k,
             None => {
                 tracing::warn!(
-                    "payment {} needs capture recovery but has no bank_key; clearing inflight",
-                    payment.id
+                    "payment {} needs {} recovery but has no bank_key; clearing inflight",
+                    payment.id, label
                 );
                 let _ = self.repo.clear_inflight(payment.id).await;
-                return;
+                return None;
             }
         };
         let bank_ref = match payment.bank_reference.as_deref() {
             Some(r) => r.to_string(),
             None => {
-                tracing::warn!("payment {} AUTHORIZED but missing bank_reference", payment.id);
+                tracing::warn!("payment {} missing bank_reference during {} recovery", payment.id, label);
                 let _ = self.repo.clear_inflight(payment.id).await;
-                return;
+                return None;
             }
+        };
+        Some((bank_key, bank_ref))
+    }
+
+    async fn clear_inflight_and_client_key(&self, payment: &StuckPayment) {
+        if let Some(ref client_key) = payment.client_key {
+            let _ = self.repo.delete_idempotency_key(client_key).await;
+        }
+        let _ = self.repo.clear_inflight(payment.id).await;
+    }
+
+    async fn replay_capture(&self, payment: &StuckPayment) {
+        let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "capture").await else {
+            return;
         };
 
         match self.bank.capture(
-            CaptureRequest { authorization_id: bank_ref.clone(), amount: payment.amount_cents },
+            CaptureRequest { authorization_id: bank_ref, amount: payment.amount_cents },
             Some(bank_key),
         ).await {
             Ok(resp) => {
-                // Use complete_payment_operation so the state update and inflight
-                // clear are atomic, matching the happy-path behaviour.
                 let _ = self.repo.complete_payment_operation(
                     payment.id,
                     Some(PaymentState::Authorized),
                     PaymentState::Captured,
                     Some(resp.capture_id),
-                    None, // no client key to complete during recovery
+                    payment.client_key.as_deref(),
                     None,
                 ).await;
                 tracing::info!("recovery: payment {} captured successfully", payment.id);
@@ -146,37 +154,20 @@ impl RecoveryWorker {
                     "payment {} capture permanently rejected by bank ({}); leaving AUTHORIZED for review",
                     payment.id, e
                 );
-                let _ = self.repo.clear_inflight(payment.id).await;
+                self.clear_inflight_and_client_key(payment).await;
             }
             Err(e) => {
                 tracing::warn!(
-                    "payment {} capture transient error ({}); will retry next cycle",
+                    "payment {} capture transient error ({}); will retry after lease expires",
                     payment.id, e
                 );
-                // Leave inflight so the next cycle picks it up again.
             }
         }
     }
 
     async fn replay_void(&self, payment: &StuckPayment) {
-        let bank_key = match payment.bank_key.as_deref() {
-            Some(k) => k,
-            None => {
-                tracing::warn!(
-                    "payment {} needs void recovery but has no bank_key; clearing inflight",
-                    payment.id
-                );
-                let _ = self.repo.clear_inflight(payment.id).await;
-                return;
-            }
-        };
-        let bank_ref = match payment.bank_reference.as_deref() {
-            Some(r) => r.to_string(),
-            None => {
-                tracing::warn!("payment {} AUTHORIZED but missing bank_reference", payment.id);
-                let _ = self.repo.clear_inflight(payment.id).await;
-                return;
-            }
+        let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "void").await else {
+            return;
         };
 
         match self.bank.void(
@@ -189,7 +180,7 @@ impl RecoveryWorker {
                     Some(PaymentState::Authorized),
                     PaymentState::Voided,
                     Some(resp.void_id),
-                    None,
+                    payment.client_key.as_deref(),
                     None,
                 ).await;
                 tracing::info!("recovery: payment {} voided successfully", payment.id);
@@ -204,35 +195,22 @@ impl RecoveryWorker {
                     Some(PaymentState::Authorized),
                     PaymentState::Voided,
                     Some(bank_ref),
-                    None,
+                    payment.client_key.as_deref(),
                     None,
                 ).await;
             }
             Err(e) => {
-                tracing::warn!("payment {} void transient error ({}); retrying next cycle", payment.id, e);
+                tracing::warn!(
+                    "payment {} void transient error ({}); will retry after lease expires",
+                    payment.id, e
+                );
             }
         }
     }
 
     async fn replay_refund(&self, payment: &StuckPayment) {
-        let bank_key = match payment.bank_key.as_deref() {
-            Some(k) => k,
-            None => {
-                tracing::warn!(
-                    "payment {} needs refund recovery but has no bank_key; clearing inflight",
-                    payment.id
-                );
-                let _ = self.repo.clear_inflight(payment.id).await;
-                return;
-            }
-        };
-        let bank_ref = match payment.bank_reference.as_deref() {
-            Some(r) => r.to_string(),
-            None => {
-                tracing::warn!("payment {} CAPTURED but missing bank_reference", payment.id);
-                let _ = self.repo.clear_inflight(payment.id).await;
-                return;
-            }
+        let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "refund").await else {
+            return;
         };
 
         match self.bank.refund(
@@ -245,7 +223,7 @@ impl RecoveryWorker {
                     Some(PaymentState::Captured),
                     PaymentState::Refunded,
                     Some(resp.refund_id),
-                    None,
+                    payment.client_key.as_deref(),
                     None,
                 ).await;
                 tracing::info!("recovery: payment {} refunded successfully", payment.id);
@@ -255,10 +233,13 @@ impl RecoveryWorker {
                     "payment {} refund permanently rejected by bank ({}); clearing inflight for review",
                     payment.id, e
                 );
-                let _ = self.repo.clear_inflight(payment.id).await;
+                self.clear_inflight_and_client_key(payment).await;
             }
             Err(e) => {
-                tracing::warn!("payment {} refund transient error ({}); retrying next cycle", payment.id, e);
+                tracing::warn!(
+                    "payment {} refund transient error ({}); will retry after lease expires",
+                    payment.id, e
+                );
             }
         }
     }
@@ -283,16 +264,19 @@ impl RecoveryWorker {
 
                 match payment.bank_reference {
                     Some(ref bank_ref) => {
+                        let bank_key = Uuid::new_v4().to_string();
                         match self.bank.void(
                             VoidRequest { authorization_id: bank_ref.clone() },
-                            None, // stale sweep uses no idempotency key — one-shot best effort
+                            Some(bank_key.as_str()),
                         ).await {
-                            Ok(_) => {
-                                let _ = self.repo.update_state(
+                            Ok(resp) => {
+                                let _ = self.repo.complete_payment_operation(
                                     payment.id,
                                     Some(PaymentState::Authorized),
                                     PaymentState::Voided,
-                                    Some(bank_ref.clone()),
+                                    Some(resp.void_id),
+                                    None,
+                                    None,
                                 ).await;
                                 tracing::info!("payment {} voided at bank and locally", payment.id);
                             }
@@ -302,11 +286,13 @@ impl RecoveryWorker {
                                     "payment {} AUTHORIZED but bank void rejected ({}), marking VOIDED locally",
                                     payment.id, bank_ref
                                 );
-                                let _ = self.repo.update_state(
+                                let _ = self.repo.complete_payment_operation(
                                     payment.id,
                                     Some(PaymentState::Authorized),
                                     PaymentState::Voided,
                                     Some(bank_ref.clone()),
+                                    None,
+                                    None,
                                 ).await;
                             }
                             Err(_) => {
@@ -323,10 +309,12 @@ impl RecoveryWorker {
                             "payment {} AUTHORIZED but no bank reference; marking VOIDED locally",
                             payment.id
                         );
-                        let _ = self.repo.update_state(
+                        let _ = self.repo.complete_payment_operation(
                             payment.id,
                             Some(PaymentState::Authorized),
                             PaymentState::Voided,
+                            None,
+                            None,
                             None,
                         ).await;
                     }
@@ -338,9 +326,9 @@ impl RecoveryWorker {
     }
 
     /// Process stranded idempotency keys in batches. For each key stuck in
-    /// 'processing' beyond the TTL, look up its payment and either mark the
-    /// key completed (work already done) or delete it (nothing happened,
-    /// safe to retry).
+    /// 'processing' beyond the TTL, verify whether its operation actually
+    /// succeeded on the linked payment: if so, mark the key completed;
+    /// otherwise delete the key so a safe retry can proceed.
     async fn reconcile_stale_idempotency_keys(&self) -> Result<(), GatewayError> {
         const BATCH: i64 = 100;
         const STALE_SECONDS: i64 = 300; // 5 minutes
@@ -351,8 +339,7 @@ impl RecoveryWorker {
                 break;
             }
 
-            for (key, payment_id, order_id, _request_hash, _started_at) in keys {
-                // Find the payment this key belongs to.
+            for (key, payment_id, order_id, _request_hash, _started_at, operation) in keys {
                 let payment = match payment_id {
                     Some(id) => self.repo.get_payment(id).await?,
                     None => match order_id {
@@ -361,25 +348,24 @@ impl RecoveryWorker {
                     }
                 };
 
-                match payment {
-                    Some(p) if p.state != PaymentState::Pending => {
-                        // Work reached the bank and a state transition happened.
-                        // Mark the key completed so retries replay this payment.
+                let succeeded_payment = match (operation.as_deref(), payment) {
+                    (Some("authorize") | None, Some(p)) if p.state != PaymentState::Pending => Some(p),
+                    (Some("capture"), Some(p))
+                        if matches!(p.state, PaymentState::Captured | PaymentState::Refunded) => Some(p),
+                    (Some("void"), Some(p)) if p.state == PaymentState::Voided => Some(p),
+                    (Some("refund"), Some(p)) if p.state == PaymentState::Refunded => Some(p),
+                    _ => None,
+                };
+
+                match succeeded_payment {
+                    Some(p) => {
                         if let Err(e) = self.repo.mark_idempotency_completed_from_payment(&key, &p).await {
                             tracing::warn!("failed to complete idempotency key {}: {}", key, e);
                         }
                     }
-                    Some(_) => {
-                        // Payment still PENDING: no bank charge happened. Safe to
-                        // drop the key so a retry can proceed without duplication.
-                        if let Err(e) = self.repo.delete_idempotency_key(&key).await {
-                            tracing::warn!("failed to delete idempotency key {}: {}", key, e);
-                        }
-                    }
                     None => {
-                        // No payment found: orphaned key. Drop it.
                         if let Err(e) = self.repo.delete_idempotency_key(&key).await {
-                            tracing::warn!("failed to delete orphaned idempotency key {}: {}", key, e);
+                            tracing::warn!("failed to delete stale idempotency key {}: {}", key, e);
                         }
                     }
                 }

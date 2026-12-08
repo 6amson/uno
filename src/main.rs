@@ -13,6 +13,7 @@ use crate::services::idempotency::IdempotencyLayer;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+
 #[tokio::main]
 async fn main() {
     dotenv::dotenv().ok();
@@ -52,7 +53,7 @@ async fn main() {
 mod tests {
     use super::*;
     use crate::domain::errors::GatewayError;
-    use crate::domain::models::PaymentState;
+    use crate::domain::models::{CardToken, PaymentState};
     use crate::services::idempotency::IdempotencyOutcome;
     use chrono::Utc;
     use uuid::Uuid;
@@ -66,10 +67,10 @@ mod tests {
         let order_id = "order-1";
         let amount = 1000;
         let card_last_four = "4242";
-        let request_hash = IdempotencyLayer::hash_request(order_id, amount, card_last_four);
+        let request_hash = IdempotencyLayer::hash_request("authorize", order_id, amount, card_last_four);
 
         // First caller reserves the key
-        let outcome = idempotency.check_or_reserve(key, order_id, amount, card_last_four).await.unwrap();
+        let outcome = idempotency.check_or_reserve(key, "authorize", order_id, amount, card_last_four, None).await.unwrap();
         assert!(matches!(outcome, IdempotencyOutcome::Reserved));
 
         // Complete the key
@@ -77,7 +78,7 @@ mod tests {
         idempotency.complete(key, &request_hash, None, response_body).await.unwrap();
 
         // Second caller with same key replays
-        let outcome2 = idempotency.check_or_reserve(key, order_id, amount, card_last_four).await.unwrap();
+        let outcome2 = idempotency.check_or_reserve(key, "authorize", order_id, amount, card_last_four, None).await.unwrap();
         match outcome2 {
             IdempotencyOutcome::Replay(body) => {
                 assert_eq!(body, response_body);
@@ -92,16 +93,16 @@ mod tests {
         let idempotency = IdempotencyLayer::new(repo.clone());
 
         let key = "test-key-conflict";
-        let request_hash1 = IdempotencyLayer::hash_request("order-1", 1000, "4242");
+        let request_hash1 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
 
         // First caller reserves and completes
-        let outcome = idempotency.check_or_reserve(key, "order-1", 1000, "4242").await.unwrap();
+        let outcome = idempotency.check_or_reserve(key, "authorize", "order-1", 1000, "4242", None).await.unwrap();
         assert!(matches!(outcome, IdempotencyOutcome::Reserved));
 
         idempotency.complete(key, &request_hash1, None, r#"{"payment_id":"abc"}"#).await.unwrap();
 
         // Second caller with same key but different payload
-        let outcome2 = idempotency.check_or_reserve(key, "order-1", 2000, "4242").await;
+        let outcome2 = idempotency.check_or_reserve(key, "authorize", "order-1", 2000, "4242", None).await;
         assert!(matches!(outcome2, Err(GatewayError::IdempotencyConflict)));
     }
 
@@ -134,7 +135,7 @@ mod tests {
 
         // Insert a stranded processing idempotency key linked to the payment
         let key = "stranded-key-1";
-        let request_hash = IdempotencyLayer::hash_request("order-1", 1000, "4242");
+        let request_hash = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
         let five_minutes_ago = now - chrono::Duration::minutes(6);
 
         sqlx::query(
@@ -347,7 +348,7 @@ mod tests {
             .unwrap();
 
         // Manually invoke the recovery reconciliation logic
-        let worker = crate::services::recovery::RecoveryWorker::new(repo.clone(), bank, Duration::from_secs(30));
+        let _worker = crate::services::recovery::RecoveryWorker::new(repo.clone(), bank, Duration::from_secs(30));
         // Use a private method call via a wrapper is not possible; instead test the repo method directly
         let stale = service.repo.list_stale_authorized(604_800, 100).await.unwrap();
         assert_eq!(stale.len(), 1);

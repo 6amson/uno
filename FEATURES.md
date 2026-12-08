@@ -166,12 +166,13 @@ Managed via SQLx migrations in `src/storage/migrations/`:
 | `0004_payment_state_enum.sql` | Convert `payments.state` from TEXT to `payment_state` enum |
 | `0005_authorized_at.sql` | Add `authorized_at` to `payments` |
 | `0006_inflight_operation.sql` | Add `operation` and `bank_key` to `inflight` table |
+| `0007_idempotency_operation_and_inflight_lease.sql` | Add `operation` to `idempotency_keys`; `locked_until` and `client_key` to `inflight` |
 
 ### Tables
 - `payments` — core payment records with state, bank reference, timestamps
 - `state_history` — audit trail of every state transition
-- `idempotency_keys` — client idempotency key coordination
-- `inflight` — in-flight markers with `operation` and `bank_key` for deterministic crash recovery replay
+- `idempotency_keys` — client idempotency key coordination (includes `operation`)
+- `inflight` — in-flight markers with `operation`, `bank_key`, `client_key`, and lease lock (`locked_until`) for crash recovery replay
 
 ### Indexes
 - `payments(order_id)`, `payments(customer_id)`, `payments(state)`
@@ -183,7 +184,7 @@ Managed via SQLx migrations in `src/storage/migrations/`:
 
 | Method | Path | Body | Headers | Description |
 |--------|------|------|---------|-------------|
-| POST | `/payments/authorize` | JSON (see below) | — | Authorize payment |
+| POST | `/payments/authorize` | JSON (see below) | `Idempotency-Key` | Authorize payment |
 | POST | `/payments/{id}/capture` | — | `Idempotency-Key` | Capture funds |
 | POST | `/payments/{id}/void` | — | `Idempotency-Key` | Void authorization |
 | POST | `/payments/{id}/refund` | — | `Idempotency-Key` | Refund payment |

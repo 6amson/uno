@@ -42,10 +42,18 @@ impl IdempotencyLayer {
         }
     }
 
-    /// Derive a deterministic hash from canonical request fields so that
-    /// reusing an idempotency key for a different payload is detected.
-    pub fn hash_request(order_id: &str, amount_cents: i64, card_last_four: &str) -> String {
+    /// Derive a deterministic hash from canonical request fields (including
+    /// `operation`) so that reusing an idempotency key for a different payload
+    /// or across different operations (e.g. authorize vs capture) is detected.
+    pub fn hash_request(
+        operation: &str,
+        order_id: &str,
+        amount_cents: i64,
+        card_last_four: &str,
+    ) -> String {
         let mut hasher = Sha256::new();
+        hasher.update(operation.as_bytes());
+        hasher.update(b"|");
         hasher.update(order_id.as_bytes());
         hasher.update(b"|");
         hasher.update(amount_cents.to_string().as_bytes());
@@ -72,11 +80,13 @@ impl IdempotencyLayer {
     pub async fn check_or_reserve(
         &self,
         key: &str,
+        operation: &str,
         order_id: &str,
         amount_cents: i64,
         card_last_four: &str,
+        payment_id: Option<Uuid>,
     ) -> Result<IdempotencyOutcome, GatewayError> {
-        let request_hash = Self::hash_request(order_id, amount_cents, card_last_four);
+        let request_hash = Self::hash_request(operation, order_id, amount_cents, card_last_four);
 
         // 1. Memory fast path (completed entries only).
         {
@@ -92,7 +102,10 @@ impl IdempotencyLayer {
         }
 
         // 2. Atomically reserve the key in Postgres (source of truth).
-        let won = self.repo.reserve_idempotency(key, &request_hash, order_id).await?;
+        let won = self
+            .repo
+            .reserve_idempotency(key, &request_hash, order_id, operation, payment_id)
+            .await?;
         if won {
             return Ok(IdempotencyOutcome::Reserved);
         }
@@ -190,35 +203,42 @@ mod tests {
 
     #[test]
     fn hash_request_is_deterministic() {
-        let h1 = IdempotencyLayer::hash_request("order-1", 1000, "4242");
-        let h2 = IdempotencyLayer::hash_request("order-1", 1000, "4242");
+        let h1 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
+        let h2 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
         assert_eq!(h1, h2);
     }
 
     #[test]
+    fn hash_request_differs_by_operation() {
+        let h1 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
+        let h2 = IdempotencyLayer::hash_request("capture", "order-1", 1000, "4242");
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
     fn hash_request_differs_by_amount() {
-        let h1 = IdempotencyLayer::hash_request("order-1", 1000, "4242");
-        let h2 = IdempotencyLayer::hash_request("order-1", 2000, "4242");
+        let h1 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
+        let h2 = IdempotencyLayer::hash_request("authorize", "order-1", 2000, "4242");
         assert_ne!(h1, h2);
     }
 
     #[test]
     fn hash_request_differs_by_card_last_four() {
-        let h1 = IdempotencyLayer::hash_request("order-1", 1000, "4242");
-        let h2 = IdempotencyLayer::hash_request("order-1", 1000, "1234");
+        let h1 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
+        let h2 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "1234");
         assert_ne!(h1, h2);
     }
 
     #[test]
     fn hash_request_differs_by_order_id() {
-        let h1 = IdempotencyLayer::hash_request("order-1", 1000, "4242");
-        let h2 = IdempotencyLayer::hash_request("order-2", 1000, "4242");
+        let h1 = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
+        let h2 = IdempotencyLayer::hash_request("authorize", "order-2", 1000, "4242");
         assert_ne!(h1, h2);
     }
 
     #[test]
     fn hash_request_is_64_hex_chars() {
-        let h = IdempotencyLayer::hash_request("order-1", 1000, "4242");
+        let h = IdempotencyLayer::hash_request("authorize", "order-1", 1000, "4242");
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
     }
