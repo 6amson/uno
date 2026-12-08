@@ -13,7 +13,6 @@ pub enum GatewayError {
     #[error("storage error: {0}")]
     Storage(String),
     #[error("validation error: {0}")]
-    #[allow(dead_code)]
     Validation(String),
     #[error("internal error: {0}")]
     Internal(String),

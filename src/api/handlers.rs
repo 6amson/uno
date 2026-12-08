@@ -101,7 +101,9 @@ fn idempotency_key_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get("Idempotency-Key")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub async fn capture(
@@ -228,7 +230,27 @@ pub async fn openapi_spec() -> Json<serde_json::Value> {
                             }
                         },
                         "400": {
-                            "description": "Bad request",
+                            "description": "Bad request (validation error)",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ErrorResponse"
+                                    }
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Idempotency key conflict",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "$ref": "#/components/schemas/ErrorResponse"
+                                    }
+                                }
+                            }
+                        },
+                        "502": {
+                            "description": "Upstream bank error",
                             "content": {
                                 "application/json": {
                                     "schema": {
@@ -275,18 +297,22 @@ pub async fn openapi_spec() -> Json<serde_json::Value> {
                         }
                     ],
                     "responses": {
-                        "200": {
-                            "description": "Payment captured"
-                        },
+                        "200": { "description": "Payment captured" },
                         "400": {
-                            "description": "Bad request",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
+                            "description": "Invalid state transition",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "404": {
+                            "description": "Payment not found",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "409": {
+                            "description": "Idempotency key conflict",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "502": {
+                            "description": "Upstream bank error or expired authorization",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
                         }
                     }
                 }
@@ -316,18 +342,22 @@ pub async fn openapi_spec() -> Json<serde_json::Value> {
                         }
                     ],
                     "responses": {
-                        "200": {
-                            "description": "Payment voided"
-                        },
+                        "200": { "description": "Payment voided" },
                         "400": {
-                            "description": "Bad request",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
+                            "description": "Invalid state transition",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "404": {
+                            "description": "Payment not found",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "409": {
+                            "description": "Idempotency key conflict",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "502": {
+                            "description": "Upstream bank error",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
                         }
                     }
                 }
@@ -357,18 +387,22 @@ pub async fn openapi_spec() -> Json<serde_json::Value> {
                         }
                     ],
                     "responses": {
-                        "200": {
-                            "description": "Payment refunded"
-                        },
+                        "200": { "description": "Payment refunded" },
                         "400": {
-                            "description": "Bad request",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
+                            "description": "Invalid state transition",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "404": {
+                            "description": "Payment not found",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "409": {
+                            "description": "Idempotency key conflict",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+                        },
+                        "502": {
+                            "description": "Upstream bank error",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
                         }
                     }
                 }

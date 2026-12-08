@@ -2,6 +2,7 @@ use crate::storage::repository::{Repository, StuckPayment};
 use crate::bank::client::{BankClient, BankError, CaptureRequest, VoidRequest, RefundRequest};
 use crate::domain::models::PaymentState;
 use crate::domain::errors::GatewayError;
+use std::collections::HashSet;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -129,6 +130,31 @@ impl RecoveryWorker {
         let _ = self.repo.clear_inflight(payment.id).await;
     }
 
+    async fn commit_recovery_transition(
+        &self,
+        payment_id: Uuid,
+        from: PaymentState,
+        to: PaymentState,
+        bank_ref: Option<String>,
+        client_key: Option<&str>,
+        success_msg: &str,
+    ) {
+        match self.repo.complete_payment_operation(
+            payment_id,
+            Some(from),
+            to,
+            bank_ref,
+            client_key,
+            None,
+        ).await {
+            Ok(_) => tracing::info!("{}: payment {}", success_msg, payment_id),
+            Err(e) => tracing::error!(
+                "recovery DB commit failed for payment {} ({:?} -> {:?}): {}",
+                payment_id, from, to, e
+            ),
+        }
+    }
+
     async fn replay_capture(&self, payment: &StuckPayment) {
         let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "capture").await else {
             return;
@@ -139,15 +165,14 @@ impl RecoveryWorker {
             Some(bank_key),
         ).await {
             Ok(resp) => {
-                let _ = self.repo.complete_payment_operation(
+                self.commit_recovery_transition(
                     payment.id,
-                    Some(PaymentState::Authorized),
+                    PaymentState::Authorized,
                     PaymentState::Captured,
                     Some(resp.capture_id),
                     payment.client_key.as_deref(),
-                    None,
+                    "recovery: captured",
                 ).await;
-                tracing::info!("recovery: payment {} captured successfully", payment.id);
             }
             Err(BankError::Permanent(e)) => {
                 tracing::warn!(
@@ -175,28 +200,27 @@ impl RecoveryWorker {
             Some(bank_key),
         ).await {
             Ok(resp) => {
-                let _ = self.repo.complete_payment_operation(
+                self.commit_recovery_transition(
                     payment.id,
-                    Some(PaymentState::Authorized),
+                    PaymentState::Authorized,
                     PaymentState::Voided,
                     Some(resp.void_id),
                     payment.client_key.as_deref(),
-                    None,
+                    "recovery: voided",
                 ).await;
-                tracing::info!("recovery: payment {} voided successfully", payment.id);
             }
             Err(BankError::Permanent(e)) => {
                 tracing::warn!(
                     "payment {} void permanently rejected ({}); marking VOIDED locally",
                     payment.id, e
                 );
-                let _ = self.repo.complete_payment_operation(
+                self.commit_recovery_transition(
                     payment.id,
-                    Some(PaymentState::Authorized),
+                    PaymentState::Authorized,
                     PaymentState::Voided,
                     Some(bank_ref),
                     payment.client_key.as_deref(),
-                    None,
+                    "recovery: marked VOIDED locally after permanent bank rejection",
                 ).await;
             }
             Err(e) => {
@@ -218,15 +242,14 @@ impl RecoveryWorker {
             Some(bank_key),
         ).await {
             Ok(resp) => {
-                let _ = self.repo.complete_payment_operation(
+                self.commit_recovery_transition(
                     payment.id,
-                    Some(PaymentState::Captured),
+                    PaymentState::Captured,
                     PaymentState::Refunded,
                     Some(resp.refund_id),
                     payment.client_key.as_deref(),
-                    None,
+                    "recovery: refunded",
                 ).await;
-                tracing::info!("recovery: payment {} refunded successfully", payment.id);
             }
             Err(BankError::Permanent(e)) => {
                 tracing::warn!(
@@ -246,17 +269,27 @@ impl RecoveryWorker {
 
     /// Sweep AUTHORIZED payments older than the TTL (default 7 days).
     /// Attempts to void at the bank and transitions locally to VOIDED.
+    /// Tracks seen IDs within a cycle so transient errors never cause an infinite loop.
     async fn reconcile_stale_authorized_payments(&self) -> Result<(), GatewayError> {
         const BATCH: i64 = 100;
         const STALE_SECONDS: i64 = 604_800; // 7 days
 
+        let mut seen: HashSet<Uuid> = HashSet::new();
+
         loop {
             let payments = self.repo.list_stale_authorized(STALE_SECONDS, BATCH).await?;
-            if payments.is_empty() {
+            let batch_len = payments.len();
+            if batch_len == 0 {
                 break;
             }
 
+            let mut any_new = false;
             for payment in payments {
+                if !seen.insert(payment.id) {
+                    continue;
+                }
+                any_new = true;
+
                 tracing::warn!(
                     "payment {} ({}) authorized at {:?}, age exceeds {}s; voiding at bank",
                     payment.id, payment.order_id, payment.authorized_at, STALE_SECONDS
@@ -270,35 +303,33 @@ impl RecoveryWorker {
                             Some(bank_key.as_str()),
                         ).await {
                             Ok(resp) => {
-                                let _ = self.repo.complete_payment_operation(
+                                self.commit_recovery_transition(
                                     payment.id,
-                                    Some(PaymentState::Authorized),
+                                    PaymentState::Authorized,
                                     PaymentState::Voided,
                                     Some(resp.void_id),
                                     None,
-                                    None,
+                                    "stale auth voided at bank and locally",
                                 ).await;
-                                tracing::info!("payment {} voided at bank and locally", payment.id);
                             }
                             Err(BankError::Permanent(_)) => {
-                                // Bank auth expired or already voided — mark VOIDED locally.
                                 tracing::warn!(
                                     "payment {} AUTHORIZED but bank void rejected ({}), marking VOIDED locally",
                                     payment.id, bank_ref
                                 );
-                                let _ = self.repo.complete_payment_operation(
+                                self.commit_recovery_transition(
                                     payment.id,
-                                    Some(PaymentState::Authorized),
+                                    PaymentState::Authorized,
                                     PaymentState::Voided,
                                     Some(bank_ref.clone()),
                                     None,
-                                    None,
+                                    "stale auth marked VOIDED locally",
                                 ).await;
                             }
                             Err(_) => {
                                 // Transient error — leave AUTHORIZED, retry next cycle.
                                 tracing::warn!(
-                                    "payment {} AUTHORIZED, bank void transient error, retrying later",
+                                    "payment {} AUTHORIZED, bank void transient error, retrying next cycle",
                                     payment.id
                                 );
                             }
@@ -309,16 +340,20 @@ impl RecoveryWorker {
                             "payment {} AUTHORIZED but no bank reference; marking VOIDED locally",
                             payment.id
                         );
-                        let _ = self.repo.complete_payment_operation(
+                        self.commit_recovery_transition(
                             payment.id,
-                            Some(PaymentState::Authorized),
+                            PaymentState::Authorized,
                             PaymentState::Voided,
                             None,
                             None,
-                            None,
+                            "stale auth without bank_reference marked VOIDED locally",
                         ).await;
                     }
                 }
+            }
+
+            if !any_new || batch_len < BATCH as usize {
+                break;
             }
         }
 
@@ -329,17 +364,27 @@ impl RecoveryWorker {
     /// 'processing' beyond the TTL, verify whether its operation actually
     /// succeeded on the linked payment: if so, mark the key completed;
     /// otherwise delete the key so a safe retry can proceed.
+    /// Tracks seen keys within a cycle so DB errors never cause an infinite loop.
     async fn reconcile_stale_idempotency_keys(&self) -> Result<(), GatewayError> {
         const BATCH: i64 = 100;
         const STALE_SECONDS: i64 = 300; // 5 minutes
 
+        let mut seen: HashSet<String> = HashSet::new();
+
         loop {
             let keys = self.repo.list_stale_processing_keys(STALE_SECONDS, BATCH).await?;
-            if keys.is_empty() {
+            let batch_len = keys.len();
+            if batch_len == 0 {
                 break;
             }
 
+            let mut any_new = false;
             for (key, payment_id, order_id, _request_hash, _started_at, operation) in keys {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                any_new = true;
+
                 let payment = match payment_id {
                     Some(id) => self.repo.get_payment(id).await?,
                     None => match order_id {
@@ -369,6 +414,10 @@ impl RecoveryWorker {
                         }
                     }
                 }
+            }
+
+            if !any_new || batch_len < BATCH as usize {
+                break;
             }
         }
 

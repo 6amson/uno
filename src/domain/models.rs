@@ -28,17 +28,6 @@ pub struct Payment {
     pub authorized_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-#[allow(dead_code)]
-pub struct StateHistory {
-    pub id: Uuid,
-    pub payment_id: Uuid,
-    pub from_state: Option<PaymentState>,
-    pub to_state: PaymentState,
-    pub bank_reference: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardToken {
     pub card_number: String,

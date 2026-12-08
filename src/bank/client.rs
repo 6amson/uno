@@ -1,5 +1,5 @@
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json;
 use thiserror::Error;
 use std::time::Duration;
@@ -106,17 +106,7 @@ impl BankClient {
         req: AuthorizeRequest,
         idempotency_key: Option<&str>,
     ) -> Result<AuthorizeResponse, BankError> {
-        let url = format!("{}/api/v1/authorizations", self.base_url);
-        let resp = self.retry(move || {
-            let req_clone = req.clone();
-            let mut request = self.client.post(&url).json(&req_clone);
-            if let Some(key) = idempotency_key {
-                request = request.header("Idempotency-Key", key);
-            }
-            async move { request.send().await }
-        }).await?;
-
-        resp.json::<AuthorizeResponse>().await.map_err(BankError::Client)
+        self.post_json("/api/v1/authorizations", &req, idempotency_key).await
     }
 
     pub async fn capture(
@@ -124,17 +114,7 @@ impl BankClient {
         req: CaptureRequest,
         idempotency_key: Option<&str>,
     ) -> Result<CaptureResponse, BankError> {
-        let url = format!("{}/api/v1/captures", self.base_url);
-        let resp = self.retry(move || {
-            let req_clone = req.clone();
-            let mut request = self.client.post(&url).json(&req_clone);
-            if let Some(key) = idempotency_key {
-                request = request.header("Idempotency-Key", key);
-            }
-            async move { request.send().await }
-        }).await?;
-
-        resp.json::<CaptureResponse>().await.map_err(BankError::Client)
+        self.post_json("/api/v1/captures", &req, idempotency_key).await
     }
 
     pub async fn void(
@@ -142,17 +122,7 @@ impl BankClient {
         req: VoidRequest,
         idempotency_key: Option<&str>,
     ) -> Result<VoidResponse, BankError> {
-        let url = format!("{}/api/v1/voids", self.base_url);
-        let resp = self.retry(move || {
-            let req_clone = req.clone();
-            let mut request = self.client.post(&url).json(&req_clone);
-            if let Some(key) = idempotency_key {
-                request = request.header("Idempotency-Key", key);
-            }
-            async move { request.send().await }
-        }).await?;
-
-        resp.json::<VoidResponse>().await.map_err(BankError::Client)
+        self.post_json("/api/v1/voids", &req, idempotency_key).await
     }
 
     pub async fn refund(
@@ -160,17 +130,25 @@ impl BankClient {
         req: RefundRequest,
         idempotency_key: Option<&str>,
     ) -> Result<RefundResponse, BankError> {
-        let url = format!("{}/api/v1/refunds", self.base_url);
+        self.post_json("/api/v1/refunds", &req, idempotency_key).await
+    }
+
+    async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+        idempotency_key: Option<&str>,
+    ) -> Result<Resp, BankError> {
+        let url = format!("{}{}", self.base_url, path);
         let resp = self.retry(move || {
-            let req_clone = req.clone();
-            let mut request = self.client.post(&url).json(&req_clone);
+            let mut request = self.client.post(&url).json(body);
             if let Some(key) = idempotency_key {
                 request = request.header("Idempotency-Key", key);
             }
             async move { request.send().await }
         }).await?;
 
-        resp.json::<RefundResponse>().await.map_err(BankError::Client)
+        resp.json::<Resp>().await.map_err(BankError::Client)
     }
 
     /// Retry transient failures (HTTP 5xx, 408, timeouts, connection errors).
@@ -227,8 +205,4 @@ impl BankClient {
         Err(last_err
             .unwrap_or_else(|| BankError::Transient("exhausted retries".into())))
     }
-
-    // pub fn is_permanent(status: u16) -> bool {
-    //     (400..=499).contains(&status)
-    // }
 }

@@ -110,9 +110,9 @@ impl IdempotencyLayer {
             return Ok(IdempotencyOutcome::Reserved);
         }
 
-        // 3. Lost the race: another caller owns the key. Poll until it completes.
+        // 3. Lost the race: check Postgres immediately (in case the key was
+        // already completed after cache expiry), then poll while 'processing'.
         for _ in 0..50 { // ~5 seconds total
-            tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some((stored_hash, response_body, status)) = self.repo.get_idempotency(key).await? {
                 match status.as_str() {
                     "completed" => {
@@ -132,7 +132,10 @@ impl IdempotencyLayer {
                         self.cache.lock().await.insert(key.to_string(), entry);
                         return Ok(IdempotencyOutcome::Replay(body));
                     }
-                    "processing" => continue, // still in flight, keep polling
+                    "processing" => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                     _ => {
                         return Err(GatewayError::Internal(format!(
                             "unknown idempotency status: {}",
@@ -141,8 +144,16 @@ impl IdempotencyLayer {
                     }
                 }
             } else {
-                // Key disappeared; treat as conflict.
-                return Err(GatewayError::IdempotencyConflict);
+                // Previous owner released the reservation (e.g., bank failure or
+                // invalid transition); attempt to claim it cleanly.
+                let won = self
+                    .repo
+                    .reserve_idempotency(key, &request_hash, order_id, operation, payment_id)
+                    .await?;
+                if won {
+                    return Ok(IdempotencyOutcome::Reserved);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
 
@@ -151,12 +162,17 @@ impl IdempotencyLayer {
         ))
     }
 
-    /// Evict the oldest entry if we are at capacity, preventing unbounded growth.
+    /// Purge expired entries first; if still at capacity, evict an entry so
+    /// the in-memory cache stays bounded.
     async fn evict_if_full(&self) {
         let mut guard = self.cache.lock().await;
         if guard.len() >= self.max_entries {
-            if let Some(key) = guard.keys().next().cloned() {
-                guard.remove(&key);
+            let now = Self::now_seconds();
+            guard.retain(|_, v| v.expires_at > now);
+            if guard.len() >= self.max_entries {
+                if let Some(key) = guard.keys().next().cloned() {
+                    guard.remove(&key);
+                }
             }
         }
     }

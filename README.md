@@ -32,12 +32,12 @@ Migrations run automatically on startup.
 | Method | Path | Body / Headers | Description |
 |---|---|---|---|
 | POST | `/payments/authorize` | JSON body, `Idempotency-Key?` header | Authorize a payment |
-| POST | `/payments/:id/capture` | `Idempotency-Key?` header | Capture an authorized payment |
-| POST | `/payments/:id/void` | `Idempotency-Key?` header | Void an authorized payment |
-| POST | `/payments/:id/refund` | `Idempotency-Key?` header | Refund a captured payment |
-| GET | `/payments/:id` | | Get a payment |
-| GET | `/orders/:order_id/payments` | | Get payment by order |
-| GET | `/customers/:customer_id/payments` | | List payments by customer |
+| POST | `/payments/{id}/capture` | `Idempotency-Key?` header | Capture an authorized payment |
+| POST | `/payments/{id}/void` | `Idempotency-Key?` header | Void an authorized payment |
+| POST | `/payments/{id}/refund` | `Idempotency-Key?` header | Refund a captured payment |
+| GET | `/payments/{id}` | | Get a payment |
+| GET | `/orders/{order_id}/payments` | | Get payment by order |
+| GET | `/customers/{customer_id}/payments` | | List payments by customer |
 | GET | `/docs` | | Swagger UI documentation |
 | GET | `/openapi.json` | | OpenAPI 3.0.3 specification |
 

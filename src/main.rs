@@ -357,11 +357,13 @@ mod tests {
         // Manually void via recovery logic equivalent
         let _ = service
             .repo
-            .update_state(
+            .complete_payment_operation(
                 payment_id,
                 Some(PaymentState::Authorized),
                 PaymentState::Voided,
                 Some("auth_stale_ref_123".to_string()),
+                None,
+                None,
             )
             .await;
 

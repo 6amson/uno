@@ -1,6 +1,6 @@
 use sqlx::PgPool;
 use uuid::Uuid;
-use crate::domain::models::{Payment, StateHistory, PaymentState};
+use crate::domain::models::{Payment, PaymentState};
 use crate::domain::errors::GatewayError;
 use chrono::{DateTime, Utc};
 
@@ -91,98 +91,6 @@ impl Repository {
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?;
         Ok(rows)
-    }
-
-    /// Advance the payment state inside a transaction, with optimistic concurrency.
-    ///
-    /// If `from` is `Some`, the update only applies when the current DB state matches,
-    /// preventing two workers from transitioning the same payment simultaneously.
-    /// Always appends a row to `state_history` for the audit trail.
-    #[allow(dead_code)]
-    pub async fn update_state(
-        &self,
-        id: Uuid,
-        from: Option<PaymentState>,
-        to: PaymentState,
-        bank_reference: Option<String>,
-    ) -> Result<Payment, GatewayError> {
-        let mut tx = self.pool.begin().await.map_err(|e| GatewayError::Storage(e.to_string()))?;
-
-        let updated = match from {
-            Some(from_state) => {
-                sqlx::query_as::<_, Payment>(
-                    r#"
-                    UPDATE payments
-                    SET state = $2, bank_reference = $3, updated_at = NOW()
-                    WHERE id = $1 AND state = $4
-                    RETURNING *
-                    "#,
-                )
-                .bind(id)
-                .bind(to)
-                .bind(&bank_reference)
-                .bind(from_state)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| GatewayError::Storage(e.to_string()))?
-            }
-            None => {
-                sqlx::query_as::<_, Payment>(
-                    r#"
-                    UPDATE payments
-                    SET state = $2, bank_reference = $3, updated_at = NOW()
-                    WHERE id = $1
-                    RETURNING *
-                    "#,
-                )
-                .bind(id)
-                .bind(to)
-                .bind(&bank_reference)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| GatewayError::Storage(e.to_string()))?
-            }
-        };
-
-        sqlx::query(
-            r#"
-            INSERT INTO state_history (id, payment_id, from_state, to_state, bank_reference, created_at)
-            VALUES ($1, $2, $3, $4, $5, NOW())
-            "#,
-        )
-        .bind(Uuid::new_v4())
-        .bind(id)
-        .bind(from)
-        .bind(to)
-        .bind(&bank_reference)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| GatewayError::Storage(e.to_string()))?;
-
-        tx.commit().await.map_err(|e| GatewayError::Storage(e.to_string()))?;
-        Ok(updated)
-    }
-
-    /// Standalone history record (kept for callers that want to append history
-    /// without a state change, e.g. recording a bank callback).
-    #[allow(dead_code)]
-    pub async fn record_history(&self, history: &StateHistory) -> Result<(), GatewayError> {
-        sqlx::query(
-            r#"
-            INSERT INTO state_history (id, payment_id, from_state, to_state, bank_reference, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            "#,
-        )
-        .bind(history.id)
-        .bind(history.payment_id)
-        .bind(history.from_state)
-        .bind(history.to_state)
-        .bind(&history.bank_reference)
-        .bind(history.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| GatewayError::Storage(e.to_string()))?;
-        Ok(())
     }
 
     /// Find payments mid-bank-call that may be stuck after a crash or timeout.

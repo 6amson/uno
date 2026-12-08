@@ -2,8 +2,11 @@ use crate::domain::models::{Payment, CardToken, PaymentState};
 use crate::domain::errors::GatewayError;
 use crate::domain::state::StateMachine;
 use crate::storage::repository::Repository;
-use crate::bank::client::{BankClient, AuthorizeRequest, CaptureRequest, VoidRequest, RefundRequest};
+use crate::bank::client::{
+    BankClient, BankError, AuthorizeRequest, CaptureRequest, VoidRequest, RefundRequest,
+};
 use crate::services::idempotency::{IdempotencyLayer, IdempotencyOutcome};
+use std::future::Future;
 use uuid::Uuid;
 use chrono::Utc;
 
@@ -27,7 +30,7 @@ impl PaymentService {
         Self { repo, bank, idempotency }
     }
 
-    /// Authorize a payment: validate idempotency, write PENDING receipt,
+    /// Authorize a payment: validate inputs & idempotency, write PENDING receipt,
     /// call bank, then atomically transition PENDING → AUTHORIZED, store bank
     /// reference, record authorized_at, complete the client idempotency key,
     /// and clear the inflight marker — all in a single transaction.
@@ -39,6 +42,21 @@ impl PaymentService {
         card_token: CardToken,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
+        if amount_cents <= 0 {
+            return Err(GatewayError::Validation("amount_cents must be positive".into()));
+        }
+        if order_id.trim().is_empty() {
+            return Err(GatewayError::Validation("order_id must not be empty".into()));
+        }
+        if customer_id.trim().is_empty() {
+            return Err(GatewayError::Validation("customer_id must not be empty".into()));
+        }
+        if !(1..=12).contains(&card_token.expiry_month) {
+            return Err(GatewayError::Validation(
+                "card_expiry_month must be between 1 and 12".into(),
+            ));
+        }
+
         let id = Uuid::new_v4();
 
         // ── Client-facing idempotency check ──────────────────────────────────
@@ -123,43 +141,21 @@ impl PaymentService {
         payment_id: Uuid,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
-        let (payment, bank_ref) = match self
-            .prepare_transition(payment_id, idempotency_key.as_deref(), "capture", PaymentState::Captured, true)
-            .await?
-        {
-            PreparedTransition::Replay(p) => return Ok(p),
-            PreparedTransition::Proceed { payment, bank_ref } => (payment, bank_ref),
-        };
-
-        let bank_key = Uuid::new_v4().to_string();
-        if let Err(e) = self
-            .repo
-            .claim_inflight_upsert(payment_id, "capture", &bank_key, idempotency_key.as_deref())
-            .await
-        {
-            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
-            return Err(e);
-        }
-
-        let bank_resp = match self.bank.capture(
-            CaptureRequest { authorization_id: bank_ref, amount: payment.amount_cents },
-            Some(&bank_key),
-        ).await {
-            Ok(r) => r,
-            Err(e) => {
-                self.cleanup_failed_bank_call(payment_id, idempotency_key.as_deref()).await;
-                return Err(GatewayError::Bank(e.to_string()));
-            }
-        };
-
-        self.commit_operation(
-            &payment,
-            Some(PaymentState::Authorized),
-            PaymentState::Captured,
-            Some(bank_resp.capture_id),
-            idempotency_key.as_deref(),
-            None,
+        let bank = self.bank.clone();
+        self.execute_transition(
+            payment_id,
+            idempotency_key,
             "capture",
+            PaymentState::Authorized,
+            PaymentState::Captured,
+            true,
+            move |bank_ref, amount, bank_key| async move {
+                bank.capture(
+                    CaptureRequest { authorization_id: bank_ref, amount },
+                    Some(&bank_key),
+                ).await
+            },
+            |resp| resp.capture_id.clone(),
         ).await
     }
 
@@ -169,43 +165,21 @@ impl PaymentService {
         payment_id: Uuid,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
-        let (payment, bank_ref) = match self
-            .prepare_transition(payment_id, idempotency_key.as_deref(), "void", PaymentState::Voided, false)
-            .await?
-        {
-            PreparedTransition::Replay(p) => return Ok(p),
-            PreparedTransition::Proceed { payment, bank_ref } => (payment, bank_ref),
-        };
-
-        let bank_key = Uuid::new_v4().to_string();
-        if let Err(e) = self
-            .repo
-            .claim_inflight_upsert(payment_id, "void", &bank_key, idempotency_key.as_deref())
-            .await
-        {
-            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
-            return Err(e);
-        }
-
-        let bank_resp = match self.bank.void(
-            VoidRequest { authorization_id: bank_ref },
-            Some(&bank_key),
-        ).await {
-            Ok(r) => r,
-            Err(e) => {
-                self.cleanup_failed_bank_call(payment_id, idempotency_key.as_deref()).await;
-                return Err(GatewayError::Bank(e.to_string()));
-            }
-        };
-
-        self.commit_operation(
-            &payment,
-            Some(PaymentState::Authorized),
-            PaymentState::Voided,
-            Some(bank_resp.void_id),
-            idempotency_key.as_deref(),
-            None,
+        let bank = self.bank.clone();
+        self.execute_transition(
+            payment_id,
+            idempotency_key,
             "void",
+            PaymentState::Authorized,
+            PaymentState::Voided,
+            false,
+            move |bank_ref, _amount, bank_key| async move {
+                bank.void(
+                    VoidRequest { authorization_id: bank_ref },
+                    Some(&bank_key),
+                ).await
+            },
+            |resp| resp.void_id.clone(),
         ).await
     }
 
@@ -215,8 +189,43 @@ impl PaymentService {
         payment_id: Uuid,
         idempotency_key: Option<String>,
     ) -> Result<Payment, GatewayError> {
+        let bank = self.bank.clone();
+        self.execute_transition(
+            payment_id,
+            idempotency_key,
+            "refund",
+            PaymentState::Captured,
+            PaymentState::Refunded,
+            false,
+            move |bank_ref, amount, bank_key| async move {
+                bank.refund(
+                    RefundRequest { capture_id: bank_ref, amount },
+                    Some(&bank_key),
+                ).await
+            },
+            |resp| resp.refund_id.clone(),
+        ).await
+    }
+
+    /// Unified transition pipeline for `capture`, `void`, and `refund`.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_transition<Resp, F, Fut>(
+        &self,
+        payment_id: Uuid,
+        idempotency_key: Option<String>,
+        operation: &str,
+        from_state: PaymentState,
+        to_state: PaymentState,
+        enforce_auth_ttl: bool,
+        call_bank: F,
+        extract_ref: fn(&Resp) -> String,
+    ) -> Result<Payment, GatewayError>
+    where
+        F: FnOnce(String, i64, String) -> Fut,
+        Fut: Future<Output = Result<Resp, BankError>>,
+    {
         let (payment, bank_ref) = match self
-            .prepare_transition(payment_id, idempotency_key.as_deref(), "refund", PaymentState::Refunded, false)
+            .prepare_transition(payment_id, idempotency_key.as_deref(), operation, to_state, enforce_auth_ttl)
             .await?
         {
             PreparedTransition::Replay(p) => return Ok(p),
@@ -226,17 +235,14 @@ impl PaymentService {
         let bank_key = Uuid::new_v4().to_string();
         if let Err(e) = self
             .repo
-            .claim_inflight_upsert(payment_id, "refund", &bank_key, idempotency_key.as_deref())
+            .claim_inflight_upsert(payment_id, operation, &bank_key, idempotency_key.as_deref())
             .await
         {
             self.cleanup_reserved_key(idempotency_key.as_deref()).await;
             return Err(e);
         }
 
-        let bank_resp = match self.bank.refund(
-            RefundRequest { capture_id: bank_ref, amount: payment.amount_cents },
-            Some(&bank_key),
-        ).await {
+        let bank_resp = match call_bank(bank_ref, payment.amount_cents, bank_key).await {
             Ok(r) => r,
             Err(e) => {
                 self.cleanup_failed_bank_call(payment_id, idempotency_key.as_deref()).await;
@@ -246,12 +252,12 @@ impl PaymentService {
 
         self.commit_operation(
             &payment,
-            Some(PaymentState::Captured),
-            PaymentState::Refunded,
-            Some(bank_resp.refund_id),
+            Some(from_state),
+            to_state,
+            Some(extract_ref(&bank_resp)),
             idempotency_key.as_deref(),
             None,
-            "refund",
+            operation,
         ).await
     }
 
@@ -317,6 +323,7 @@ impl PaymentService {
         Ok(PreparedTransition::Proceed { payment, bank_ref })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_operation(
         &self,
         payment: &Payment,
