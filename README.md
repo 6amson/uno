@@ -43,7 +43,7 @@ Migrations run automatically on startup.
 
 ## Idempotency
 
-Pass an optional `Idempotency-Key` header on any mutating operation (authorize, capture, void, refund). The same key with the same payload replays the cached response; a different payload returns `IdempotencyConflict`.
+Pass an optional `Idempotency-Key` header on any mutating operation (authorize, capture, void, refund). The same key with the same payload replays the cached response; a different payload returns `IdempotencyConflict` once the first request has completed (while it is still in flight, callers poll briefly and may time out or take over a released key). The request hash includes the operation, so a key cannot be reused across operations.
 
 The gateway decouples client keys from bank calls: an internal UUID is always generated for the bank and recorded in the `inflight` table, ensuring bank calls remain idempotent and recoverable even when the client omits its key.
 
@@ -53,7 +53,7 @@ The gateway decouples client keys from bank calls: an internal UUID is always ge
 
 ## Recovery
 
-A background worker scans every 30 seconds for stuck payments (in-flight markers older than 5 minutes). Using the recorded operation (`capture`, `void`, `refund`) and bank idempotency key, it safely replays bank operations with bank-side deduplication. Post-bank writes are committed in a single atomic transaction. Stale authorizations (>7 days) are automatically swept and voided.
+A background worker scans every 30 seconds for stuck payments (in-flight markers older than 5 minutes). Using the recorded operation (`capture`, `void`, `refund`) and bank idempotency key, it safely replays bank operations with bank-side deduplication (a stuck `PENDING` authorize cannot be replayed — no card details are stored — so it is logged for manual reconciliation). Post-bank writes are committed in a single atomic transaction. The worker also reconciles stranded `processing` idempotency keys older than 5 minutes (completing them if their operation reached its target state, otherwise deleting them for safe retry) and sweeps stale authorizations (>7 days), voiding them at the bank.
 
 ## Test
 
@@ -61,7 +61,7 @@ A background worker scans every 30 seconds for stuck payments (in-flight markers
 cargo test --bin Uno
 ```
 
-Integration tests require a Postgres database via `DATABASE_URL` and the mock bank running at `localhost:8787`.
+Integration tests require a Postgres database via `DATABASE_URL`; the authorize/capture/refund flow tests additionally require the mock bank running at `localhost:8787`.
 
 ## Tradeoffs
 

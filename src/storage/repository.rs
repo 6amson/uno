@@ -343,6 +343,30 @@ impl Repository {
         Ok(inserted)
     }
 
+    /// Link a reserved ('processing') idempotency key to its payment.
+    /// Used by `authorize` after the PENDING payment row is inserted, since
+    /// the key is reserved before the payment exists (FK would reject
+    /// `payment_id` at reservation time). No-op if the key is not processing.
+    pub async fn link_idempotency_to_payment(
+        &self,
+        key: &str,
+        payment_id: Uuid,
+    ) -> Result<(), GatewayError> {
+        sqlx::query(
+            r#"
+            UPDATE idempotency_keys
+            SET payment_id = $2
+            WHERE key = $1 AND status = 'processing'
+            "#,
+        )
+        .bind(key)
+        .bind(payment_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     /// Publish the completed response for an idempotency key, transitioning it
     /// from 'processing' to 'completed'. Links the key to its payment and
     /// records when processing finished. No-op if the key was already completed.

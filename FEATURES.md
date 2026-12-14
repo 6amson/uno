@@ -9,7 +9,7 @@ by functional area, with notes on how each works and where to find the code.
 
 ## Related Documents
 
-- [README](../README.md) — run instructions, endpoints, quick start
+- [README](README.md) — run instructions, endpoints, quick start
 - [Architecture & Design Decisions](ARCHITECTURE.md) — system design, data flow, module boundaries, database schema, HTTP API
 
 ## 1. Payment Lifecycle
@@ -17,8 +17,9 @@ by functional area, with notes on how each works and where to find the code.
 ### Authorize (POST /payments/authorize)
 - Creates a new payment in `PENDING` state
 - Calls the bank to place an authorization hold on funds
-- On success: atomically transitions `PENDING → AUTHORIZED`, stores the bank `authorization_id`, sets `authorized_at`, and clears inflight marker
-- On bank decline/failure: payment stays `PENDING`, cleans up inflight marker, and returns error
+- On success: atomically transitions `PENDING → AUTHORIZED`, stores the bank `authorization_id`, sets `authorized_at`, completes the client idempotency key, and clears inflight marker
+- The idempotency key is reserved with `payment_id = NULL` before the payment exists (FK constraint), then linked to the payment immediately after the `PENDING` row is inserted, before the bank call
+- On bank decline/failure: payment stays `PENDING`, cleans up inflight marker and deletes the reserved client idempotency key, and returns error
 - Requires: `order_id`, `customer_id`, `amount_cents`, `card_number`, `cvv`,
   `card_last_four`, `card_expiry_month`, `card_expiry_year`
 - Accepts optional `Idempotency-Key` header
@@ -59,25 +60,36 @@ Each operation (authorize, capture, void, refund) operates on its own idempotenc
 ### Guarantees
 - **Same key + same payload** → returns the cached response from the first call
   (no duplicate bank call, no duplicate payment)
-- **Same key + different payload** → `IdempotencyConflict` error
+- **Same key + different payload** → `IdempotencyConflict` error (once the first
+  request has completed; while it is still `processing`, callers poll up to ~5s
+  and then get a timeout error, or take over the key if it was released)
 - **Different key** → treated as a new request
 
 ### Implementation
 - `idempotency_keys` table with `key` (primary key), `request_hash`, `response_body`,
-  `status` (`processing`/`completed`), `payment_id`, `order_id`, `started_at`
-- Atomic reservation via `INSERT ... ON CONFLICT DO NOTHING`
+  `status` (`processing`/`completed`), `payment_id`, `order_id`, `started_at`, `operation`
+- Atomic reservation via `INSERT ... ON CONFLICT DO NOTHING`. For authorize the key
+  is reserved with `payment_id = NULL` (payment row does not exist yet, FK) and
+  linked to the payment right after the `PENDING` row is inserted; for
+  capture/void/refund `payment_id` is set at reservation time
 - Losers of the reservation race poll Postgres every 100ms (max ~5s) until the
-  winner completes
+  winner completes; if the owner released the key they re-reserve it, and if it
+  is still `processing` after ~5s they get an internal timeout error. The request
+  hash includes `operation`, so reusing a key across operations conflicts once
+  the first request completes
 - Memory cache (per-instance, 30-minute TTL, 100k entry cap) populated immediately after post-bank database commit
 - Postgres is the source of truth
 
 ### Crash Safety & Atomic Commit
 Post-bank database writes are executed inside a single transaction (`Repository::complete_payment_operation`), removing failure windows between state updating and idempotency completion.
 If a worker crashes before the commit:
-- Recovery worker replays the recorded operation with the saved bank key (bank deduplicates)
+- Recovery worker replays the recorded capture/void/refund operation with the saved bank key (bank deduplicates); a stuck `PENDING` authorize cannot be replayed (no card details stored) and is logged with its marker cleared
 - Stranded keys in `processing` status older than TTL are reconciled:
-  - If the linked payment reached a terminal state → mark key `completed` with cached response
-  - If the payment is `PENDING` or missing → delete the key (safe retry)
+  - If the key's operation reached its target state on the linked payment
+    (looked up by `payment_id`, falling back to `order_id` when `NULL`) → mark
+    key `completed` with cached response. This is operation-specific, not
+    "terminal state": e.g. an authorize key completes on any non-`PENDING` state
+  - Otherwise (operation did not succeed, or payment missing) → delete the key (safe retry)
 
 ## 3. State Machine
 
@@ -106,23 +118,28 @@ All other transitions are rejected with `GatewayError::InvalidTransition`.
 Payments with an `inflight` marker older than 5 minutes (`list_stuck(300)`):
 - `PENDING` → cannot re-authorize (no full card details stored). Logged for manual
   intervention; inflight marker cleared.
-- `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates using the internal key; on success, atomically transition to `CAPTURED`.
-- `AUTHORIZED` + `operation="void"` → replay `bank.void(..., bank_key)`. Bank deduplicates; on success, transition to `VOIDED`.
-- `CAPTURED` + `operation="refund"` → replay `bank.refund(..., bank_key)`. Bank deduplicates; on success, transition to `REFUNDED`.
+- `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates using the internal key; on success, atomically transition to `CAPTURED`. On permanent bank rejection, clear inflight + client key; on transient error, leave for retry after the lease expires.
+- `AUTHORIZED` + `operation="void"` → replay `bank.void(..., bank_key)`. Bank deduplicates; on success, transition to `VOIDED`. On permanent bank rejection, mark `VOIDED` locally; on transient error, leave for retry after the lease expires.
+- `CAPTURED` + `operation="refund"` → replay `bank.refund(..., bank_key)`. Bank deduplicates; on success, transition to `REFUNDED`. On permanent bank rejection, clear the inflight marker and delete the client key; on transient error, leave for retry after the lease expires.
 - Terminal states or unknown operation → inflight marker cleared.
 
 ### Stranded Idempotency Keys
 Keys stuck in `processing` status older than 5 minutes, processed in batches of 100:
-- Linked payment is terminal → mark key `completed` with serialized payment as
-  cached response (retries replay correctly)
-- Linked payment is `PENDING` or missing → delete the key (safe retry)
+- The key's operation reached its target state on the linked payment (by
+  `payment_id`, falling back to `order_id` when `NULL`) → mark key `completed`
+  with serialized payment as cached response (retries replay correctly).
+  Operation-specific, not terminality: authorize completes on any
+  non-`PENDING` state, capture on `CAPTURED|REFUNDED`, void on `VOIDED`,
+  refund on `REFUNDED`
+- Otherwise → delete the key (safe retry)
 
 ### Stale Authorized Payments
 `AUTHORIZED` payments older than 7 days (based on `authorized_at` timestamp),
 processed in batches of 100:
 - Attempt bank `void()` to release the hold
 - On success → transition locally to `VOIDED`
-- On bank error → log warning, leave for next sweep
+- On permanent bank rejection, or missing `bank_reference` → mark `VOIDED` locally
+- On transient bank error → log warning, leave for next sweep
 
 ## 5. Authorization Expiry
 
@@ -145,12 +162,14 @@ Mock bank at `localhost:8787` (configurable via `BANK_URL`).
 
 ### Requirements
 - All POST endpoints require `Idempotency-Key` header (generated internally by gateway as a UUID for deduplication and recovery)
-- Bank errors (4xx with `{"error": "...", "message": "..."}` body) are surfaced
-  as `BankError::Permanent` with HTTP status and body text
+- Bank errors (4xx with `{"error": "...", "message": "..."}` body) are returned
+  internally as `BankError::Permanent` with HTTP status and body text; the
+  service layer flattens any bank error to `GatewayError::Bank` (502) for HTTP
+  callers, while the recovery worker matches on the permanent/transient type
 
 ### Retry Logic
 - HTTP 5xx or 408 → transient, retry with exponential backoff
-  (100ms, 200ms, 400ms, up to 4 attempts)
+  (`100ms · 2^attempt`, up to 4 attempts)
 - HTTP 4xx → permanent, no retry
 - Network timeouts/connect errors → transient, retry
 
@@ -213,20 +232,22 @@ Managed via SQLx migrations in `src/storage/migrations/`:
 { "error": "human-readable message" }
 ```
 
-## 8. Testing
+## 9. Testing
 
 ### Unit Tests (`cargo test --bin Uno`)
 - State machine: happy path, invalid transitions, terminal states
-- Idempotency hash: deterministic, differs by amount/card/order, 64 hex chars
+- Idempotency hash: deterministic, differs by operation/amount/card/order, 64 hex chars
 
-### Integration Tests (`cargo test --bin Uno`, requires `DATABASE_URL` and bank at `localhost:8787`)
+### Integration Tests (`cargo test --bin Uno`, requires `DATABASE_URL`)
+The authorize/capture/refund flow tests additionally require the bank at `localhost:8787`:
 - Full flow: authorize → capture → refund
 - Capture → refund flow
 - Idempotency reserve → replay (same key) → conflict (different payload)
 - Capture rejected when authorization expired (7-day TTL)
+- Recovery reconciles stranded `processing` idempotency key
 - Recovery voids stale authorized payment
 
-## 9. Configuration
+## 10. Configuration
 
 | Env Var | Description | Default |
 |---------|-------------|---------|
@@ -236,7 +257,7 @@ Managed via SQLx migrations in `src/storage/migrations/`:
 
 `.env` file in project root is loaded automatically via `dotenv`.
 
-## 10. What Is NOT Implemented
+## 11. What Is NOT Implemented
 
 - Multiple currency support (hardcoded USD)
 - Card number Luhn validation (delegated to bank)
@@ -248,7 +269,7 @@ Managed via SQLx migrations in `src/storage/migrations/`:
 - Rate limiting
 - Multi-tenant isolation (single-tenant by design)
 
-## 11. Related Documents
+## 12. Related Documents
 
 - `ARCHITECTURE.md` — system design, data flow, module boundaries
 - `TRADEOFFS.md` — engineering tradeoff analysis

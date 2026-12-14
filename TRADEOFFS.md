@@ -2,7 +2,7 @@
 
 ## Overview
 
-This payment gateway sits between an order service and a mock bank API on port 8787. It authorizes, captures, voids, and refunds card payments, storing every receipt in Postgres as the source of truth. The bank randomly fails and lags, so the design favors recoverability and consistency over raw latency. Full card numbers and CVVs are never stored; only a card token carrying last-four and expiry is retained.
+This payment gateway sits between an order service and a mock bank API on port 8787. It authorizes, captures, voids, and refunds card payments, storing every receipt in Postgres as the source of truth. The bank randomly fails and lags, so the design favors recoverability and consistency over raw latency. Full card numbers and CVVs are never stored; of the card data, only the last-four digits are retained in Postgres (expiry is validated and forwarded transiently with the bank authorize request, but not persisted).
 
 ## State machine vs. bank-driven state
 
@@ -18,7 +18,7 @@ Crucially, the gateway decouples client-facing keys from bank-facing keys. Rathe
 
 ## In-flight records, atomic transactions, and recovery
 
-Before each bank call, the gateway writes an "in-flight" marker (`payment_id`, `attempt`, `started_at`, `operation`, `bank_key`) to Postgres. After the bank responds, all subsequent writes (updating state, appending state history, setting `authorized_at`, completing client idempotency, and clearing `inflight`) are committed in a single atomic database transaction via `Repository::complete_payment_operation`.
+Before each bank call, the gateway writes an "in-flight" marker (`payment_id`, `attempt`, `started_at`, `operation`, `bank_key`, `client_key`, `locked_until`) to Postgres. After the bank responds, all subsequent writes (updating state, appending state history, setting `authorized_at`, completing client idempotency, and clearing `inflight`) are committed in a single atomic database transaction via `Repository::complete_payment_operation`.
 
 This eliminates partial failure windows where a payment transitioned in state but failed to clear inflight or complete idempotency. If the system crashes mid-operation, the inflight marker survives. The background recovery worker (`services/recovery.rs`) polls for stuck markers older than 5 minutes and resolves them deterministically by replaying the recorded operation (`capture`, `void`, `refund`) against the bank with the saved `bank_key`.
 
@@ -36,7 +36,7 @@ The `payments.state` column is a Postgres enum (`payment_state`), mirroring the 
 
 ## What we intentionally do not store
 
-We store only a card token: last-four digits, expiry month/year. No PAN, no CVV. This reduces PCI scope and limits blast radius if the DB is leaked. The tradeoff is we cannot re-present the full card to the bank on recovery; we rely on the bank reference ID returned at authorization for all subsequent capture/void/refund calls. If the bank loses its own record of a reference, we cannot reconstruct the payment from our stored data alone — another argument for treating the bank as authoritative only within our state machine's bounds.
+We persist only the last-four digits on the payment record (`CardToken` — PAN, CVV, expiry — exists only transiently for the authorize request to the bank and is never written to Postgres). No PAN, no CVV, no expiry stored. This reduces PCI scope and limits blast radius if the DB is leaked. The tradeoff is we cannot re-present the full card to the bank on recovery; we rely on the bank reference ID returned at authorization for all subsequent capture/void/refund calls. If the bank loses its own record of a reference, we cannot reconstruct the payment from our stored data alone — another argument for treating the bank as authoritative only within our state machine's bounds.
 
 ## Out-of-scope decisions
 
@@ -48,5 +48,5 @@ The gateway treats its own `payments` table as the source of truth and does not 
 
 ## Operational notes
 
-Because Postgres is required at runtime but unavailable in this environment, the code is structured to compile and the pure state machine is unit-testable without a DB. Integration tests against a real Postgres and the bank mock should be added before production use. The recovery worker runs as a spawned background task alongside the Axum server; in a multi-replica deployment, leader election or a distributed lock would be needed to avoid two workers resolving the same stuck payment simultaneously — currently out of scope.
+Postgres is required at runtime. The pure state machine is unit-testable without a DB, and the suite also includes `sqlx::test` integration tests against a real Postgres (idempotency replay/conflict, stranded-key reconciliation, stale-authorization voiding) plus authorize/capture/refund flow tests against the bank mock at `localhost:8787` — run with `cargo test --bin Uno` (16 tests). The recovery worker runs as a spawned background task alongside the Axum server. For stuck in-flight replay it already uses a 60-second atomic lease (`claim_inflight`), so two workers cannot replay the same stuck payment simultaneously; however, the stranded-key and stale-authorization sweeps have no lease or leader election, so in a multi-replica deployment they could duplicate work (e.g. repeated void attempts, each with a fresh bank key) — leader election for those sweeps remains future work.
 

@@ -60,9 +60,12 @@ impl PaymentService {
         let id = Uuid::new_v4();
 
         // ── Client-facing idempotency check ──────────────────────────────────
+        // Reserve with payment_id=None: the payment row does not exist yet,
+        // so linking `id` here would violate idempotency_keys_payment_id_fkey.
+        // The key is linked to the payment right after create_payment below.
         if let Some(key) = &idempotency_key {
             match self.idempotency.check_or_reserve(
-                key, "authorize", &order_id, amount_cents, &card_token.last_four, Some(id),
+                key, "authorize", &order_id, amount_cents, &card_token.last_four, None,
             ).await? {
                 IdempotencyOutcome::Replay(response_body) => {
                     let replay: Payment = serde_json::from_str(&response_body)
@@ -91,6 +94,15 @@ impl PaymentService {
         if let Err(e) = self.repo.create_payment(&payment).await {
             self.cleanup_reserved_key(idempotency_key.as_deref()).await;
             return Err(e);
+        }
+
+        // ── Link the reserved key to the now-existing payment ─────────────
+        // (before the bank call, so recovery can find the exact payment)
+        if let Some(key) = &idempotency_key {
+            if let Err(e) = self.repo.link_idempotency_to_payment(key, id).await {
+                self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+                return Err(e);
+            }
         }
 
         // ── Generate internal bank key and mark in-flight ─────────────────
