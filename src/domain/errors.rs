@@ -8,6 +8,8 @@ pub enum GatewayError {
     NotFound(String),
     #[error("idempotency key already used with different request")]
     IdempotencyConflict,
+    #[error("active payment already exists for order: {0}")]
+    DuplicateActivePayment(String),
     #[error("bank error: {0}")]
     Bank(String),
     #[error("storage error: {0}")]

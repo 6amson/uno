@@ -72,9 +72,13 @@ src/
 │       ├── 0004_payment_state_enum.sql — payment_state PostgreSQL enum type
 │       ├── 0005_authorized_at.sql   — authorized_at column on payments
 │       ├── 0006_inflight_operation.sql — operation and bank_key columns on inflight
-│       └── 0007_idempotency_operation_and_inflight_lease.sql — operation on
-│                                    idempotency_keys; locked_until & client_key
-│                                    on inflight
+│       ├── 0007_idempotency_operation_and_inflight_lease.sql — operation on
+│       │                            idempotency_keys; locked_until & client_key
+│       │                            on inflight
+│       ├── 0008_failed_state.sql    — FAILED value on payment_state enum
+│       └── 0009_one_active_payment_per_order.sql — dedupe older active rows
+│                                    to FAILED; partial unique index (one
+│                                    PENDING/AUTHORIZED/CAPTURED per order_id)
 └── services/
     ├── mod.rs
     ├── payment_service.rs   — Core business logic. Authorize, capture, void, refund.
@@ -135,7 +139,7 @@ PaymentService::authorize
   │     │     │     └─ [COMMIT TX]
   │     │     │     └─ populate_cache(client_key, hash, response_body)
   │     │     │     └─ Return Payment(Authorized)
-  │     │     └─ BankError → delete_idempotency_key(client_key) + clear_inflight(id)
+  │     │     └─ BankError → transition PENDING→FAILED (tx clears inflight) + delete_idempotency_key(client_key)
   │     │           → Return GatewayError::Bank (500 to client)
   │
   └─ Return JSON response to client
@@ -176,22 +180,15 @@ Uno cleanly separates client-facing and bank-facing idempotency:
 
 | Key | Issuer | Storage | Purpose | Required? |
 |---|---|---|---|---|
-| **Client Key** | Merchant / Client | `idempotency_keys` table | Gateway-level deduplication and response caching | Optional |
+| **Client Key** | Merchant / Client | `idempotency_keys` table | Gateway-level deduplication and response caching | **Required for authorize**, optional capture/void/refund |
 | **Bank Key** | Gateway (internal UUID) | `inflight` table (`bank_key`) | Bank-level deduplication and safe crash recovery replay | **Always generated** |
 
 ### Solution: Atomic Key Reservation
 
-`idempotency_keys` table:
-```sql
-key TEXT PRIMARY KEY,
-request_hash TEXT NOT NULL,
-response_body TEXT NULL,       -- NULL while processing
-status TEXT NOT NULL DEFAULT 'processing',  -- 'processing' | 'completed'
-payment_id UUID REFERENCES payments(id),
-order_id TEXT,
-started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-operation TEXT                              -- 'authorize' | 'capture' | 'void' | 'refund'
-```
+`idempotency_keys` table (full schema: §9 below): `key` PK, `request_hash`,
+`response_body` (`NULL` while `processing`), `status`
+(`processing`|`completed`), `payment_id` FK → `payments(id)`, `order_id`,
+`started_at`, and `operation` (`authorize`|`capture`|`void`|`refund`).
 
 For `authorize`, the key is reserved with `payment_id = NULL` (the payment row
 does not exist yet) and linked to the payment immediately after the `PENDING`
@@ -245,7 +242,7 @@ This reduces the post-bank crash window to a single clean binary:
 
 | Crash point | State in DB | Recovery Action |
 |-------------|-------------|-----------------|
-| Before bank call | Inflight set (`operation`, `bank_key`), payment unchanged | Recovery sees stuck inflight marker, replays or clears marker safely. Exception: a stuck `PENDING` authorize cannot be replayed (no card details are stored) — recovery logs it for manual reconciliation and clears the marker |
+| Before bank call | Inflight set (`operation`, `bank_key`), payment unchanged | Recovery sees stuck inflight marker, replays or clears marker safely. Exception: a stuck `PENDING` authorize cannot be replayed (no card details are stored) — recovery marks it `FAILED` (logged with `bank_key` for manual reconciliation), clearing the marker and freeing the order slot |
 | During bank call / Before DB commit | Payment unchanged, inflight marker intact with `bank_key` | For capture/void/refund, recovery re-issues the bank operation with `bank_key`. The bank deduplicates and returns the original result; recovery then commits the atomic transaction. (Same `PENDING` authorize exception as above.) |
 | After DB commit | Payment updated, idempotency completed, inflight cleared | Request succeeded completely; client retry immediately gets cached response. |
 
@@ -258,9 +255,13 @@ PENDING  → AUTHORIZED   (authorize)
 AUTHORIZED → CAPTURED   (capture)
 CAPTURED  → REFUNDED    (refund)
 AUTHORIZED → VOIDED     (void)
+PENDING  → FAILED       (authorize bank failure / stuck recovery)
 ```
 
 All other transitions return `GatewayError::InvalidTransition`.
+`FAILED`/`VOIDED`/`REFUNDED` are terminal and free the
+one-active-payment-per-order slot (partial unique index, migration 0009);
+`PENDING`/`AUTHORIZED`/`CAPTURED` are *active*.
 
 ### Why a pure state machine?
 
@@ -290,7 +291,7 @@ Cleared automatically during `complete_payment_operation` or error handlers.
    and no active lease (`locked_until IS NULL OR locked_until < NOW()`).
 2. Atomically acquire a 60s lease via `claim_inflight(id, 60)` (`WHERE locked_until IS NULL OR locked_until < NOW()`).
 3. **Deterministic Replay via Bank Deduplication**:
-   - `PENDING` → can't re-authorize (no full card details stored). Logged with `bank_key` for review; inflight marker cleared.
+   - `PENDING` → can't re-authorize (no full card details stored). Marked `FAILED` (terminal; `bank_key` logged for review), inflight marker cleared by the transition transaction, stranded client key deleted.
    - `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates. If success, apply atomic `complete_payment_operation` (including `client_key` if set) to transition to `CAPTURED`. On permanent bank rejection, clear the inflight marker and delete the client key; on transient error, leave the marker for retry after the lease expires.
    - `AUTHORIZED` + `operation="void"` → replay `bank.void(..., bank_key)`. Bank deduplicates. If success, transition to `VOIDED`. On permanent bank rejection, mark `VOIDED` locally; on transient error, leave for retry after lease expiry.
    - `CAPTURED` + `operation="refund"` → replay `bank.refund(..., bank_key)`. Bank deduplicates. If success, transition to `REFUNDED`. On permanent bank rejection, clear the inflight marker and delete the client key; on transient error, leave for retry after lease expiry.
@@ -306,6 +307,13 @@ Cleared automatically during `complete_payment_operation` or error handlers.
    void with a fresh internal UUID key. On success → `VOIDED` via `complete_payment_operation`.
    On permanent bank rejection (or missing `bank_reference`) → mark `VOIDED` locally.
    On transient bank error → log and leave for next sweep.
+6. Purge `completed` idempotency keys started more than 30 days ago
+   (`purge_completed_idempotency_keys`) — the retention bound for replay;
+   afterwards a client key may be reused.
+
+> Exhaustive per-operation recovery outcomes (permanent vs transient, per
+> state/operation): `FEATURES.md` §4 is canonical for recovery behaviour;
+> this section covers the design/lease rationale.
 
 ## 7. Authorization Expiry
 
@@ -387,22 +395,16 @@ client_key TEXT          -- optional client Idempotency-Key
 - `payments(authorized_at) WHERE state = 'AUTHORIZED'` (partial, for sweep)
 - `idempotency_keys(status, started_at)` (for stale key sweep)
 - `idempotency_keys(order_id)` (for recovery lookup by order)
+- `payments(order_id) WHERE state IN ('PENDING','AUTHORIZED','CAPTURED')` — **unique partial index**: at most one active payment per order (migration 0009)
 
 ## 10. HTTP API
 
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/payments/authorize` | Create authorization hold |
-| POST | `/payments/{id}/capture` | Capture authorized funds |
-| POST | `/payments/{id}/void` | Void authorization |
-| POST | `/payments/{id}/refund` | Refund captured payment |
-| GET | `/payments/{id}` | Get payment details |
-| GET | `/orders/{order_id}/payments` | Get payment by order ID |
-| GET | `/customers/{customer_id}/payments` | List payments by customer |
-| GET | `/docs` | Swagger UI |
-| GET | `/openapi.json` | OpenAPI 3.0.3 spec |
+Canonical endpoint table (method, path, body, headers): `FEATURES.md` §8.
+Live spec: `GET /openapi.json` (generated by utoipa from the handler
+annotations/DTOs in `src/api/handlers.rs` — single source of truth) and
+`GET /docs` (Swagger UI). Routes are registered in `src/api/router.rs`.
 
-All mutating operations accept an optional `Idempotency-Key` header (authorize, capture, void, refund).
+`Idempotency-Key` header: **required for authorize**, optional for capture/void/refund. Replays return the original response snapshot — use `GET /payments/{id}` for current state.
 
 All error responses return JSON: `{"error": "<message>"}`.
 
@@ -423,23 +425,16 @@ Environment variables:
   (`DATABASE_URL` must point to a test database). Tests cover full flows
   (authorize → capture → refund), idempotency reserve/replay/conflict,
   capture rejection on expired authorization, recovery reconciliation of
-  stranded `processing` keys, and recovery voiding of stale authorized payments.
+  stranded `processing` keys, recovery voiding of stale authorized payments,
+  authorize-without-key rejection, duplicate-active-payment rejection (and
+  void freeing the slot), and completed-key purge retention.
 
 The authorize/capture/refund flow tests run against the live mock bank at
 `localhost:8787`; the remaining integration tests do not call the bank.
 
 ## 13. Tradeoffs
 
-See `TRADEOFFS.md` for detailed tradeoff analysis on idempotency, recovery
-consistency, sweep intervals, and state machine design.
-
-Key tradeoffs made:
-- **Recovery is eventually consistent**: Stuck payments are resolved on the
-  next sweep (default 30s), not immediately.
-- **Idempotency key per operation**: Different keys for authorize/capture/void/
-  refund. Reusing one key across operations would cause replay of the wrong
-  response.
-- **Authorization TTL = 7 days**: Matches typical card network limits. Can be
-  adjusted via `AUTH_TTL_SECONDS` constant in `payment_service.rs`.
-- **Memory cache for idempotency**: Per-instance, 30-minute TTL, 100k entry cap.
-  Postgres is the source of truth; cache is a fast path only.
+See [`TRADEOFFS.md`](TRADEOFFS.md) for the detailed tradeoff analysis
+(idempotency, recovery consistency, sweep intervals, state machine, data
+model, and reconciliation gaps). This document intentionally does not
+restate it.

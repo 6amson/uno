@@ -58,6 +58,26 @@ mod tests {
     use chrono::Utc;
     use uuid::Uuid;
 
+    /// Shared test card (Visa test number) used by the flow tests.
+    fn test_card_token() -> CardToken {
+        CardToken {
+            card_number: "4111111111111111".to_string(),
+            cvv: "123".to_string(),
+            last_four: "1111".to_string(),
+            expiry_month: 12,
+            expiry_year: 2026,
+        }
+    }
+
+    /// Build (repo, bank, service) wired against the test pool and mock bank.
+    fn test_service(pool: PgPool) -> (Repository, BankClient, PaymentService) {
+        let repo = Repository::new(pool);
+        let bank = BankClient::new("http://localhost:8787".to_string());
+        let idempotency = IdempotencyLayer::new(repo.clone());
+        let service = PaymentService::new(repo.clone(), bank.clone(), idempotency);
+        (repo, bank, service)
+    }
+
     #[sqlx::test(migrations = "./src/storage/migrations")]
     async fn idempotency_reserve_and_replay(pool: PgPool) {
         let repo = Repository::new(pool.clone());
@@ -71,11 +91,12 @@ mod tests {
 
         // First caller reserves the key
         let outcome = idempotency.check_or_reserve(key, "authorize", order_id, amount, card_last_four, None).await.unwrap();
-        assert!(matches!(outcome, IdempotencyOutcome::Reserved));
+        assert!(matches!(outcome, IdempotencyOutcome::Reserved(_)));
 
-        // Complete the key
+        // Complete the key via the production primitives (DB write, then cache populate)
         let response_body = r#"{"payment_id":"abc","state":"Authorized"}"#;
-        idempotency.complete(key, &request_hash, None, response_body).await.unwrap();
+        repo.complete_idempotency(key, None, response_body).await.unwrap();
+        idempotency.populate_cache(key, &request_hash, response_body).await;
 
         // Second caller with same key replays
         let outcome2 = idempotency.check_or_reserve(key, "authorize", order_id, amount, card_last_four, None).await.unwrap();
@@ -97,9 +118,10 @@ mod tests {
 
         // First caller reserves and completes
         let outcome = idempotency.check_or_reserve(key, "authorize", "order-1", 1000, "4242", None).await.unwrap();
-        assert!(matches!(outcome, IdempotencyOutcome::Reserved));
+        assert!(matches!(outcome, IdempotencyOutcome::Reserved(_)));
 
-        idempotency.complete(key, &request_hash1, None, r#"{"payment_id":"abc"}"#).await.unwrap();
+        repo.complete_idempotency(key, None, r#"{"payment_id":"abc"}"#).await.unwrap();
+        idempotency.populate_cache(key, &request_hash1, r#"{"payment_id":"abc"}"#).await;
 
         // Second caller with same key but different payload
         let outcome2 = idempotency.check_or_reserve(key, "authorize", "order-1", 2000, "4242", None).await;
@@ -170,18 +192,9 @@ mod tests {
 
     #[sqlx::test(migrations = "./src/storage/migrations")]
     async fn full_flow_authorize_capture_void_refund(pool: PgPool) {
-        let repo = Repository::new(pool.clone());
-        let bank = BankClient::new("http://localhost:8787".to_string());
-        let idempotency = IdempotencyLayer::new(repo.clone());
-        let service = PaymentService::new(repo.clone(), bank.clone(), idempotency);
+        let (_repo, _bank, service) = test_service(pool.clone());
 
-        let card_token = CardToken {
-            card_number: "4111111111111111".to_string(),
-            cvv: "123".to_string(),
-            last_four: "1111".to_string(),
-            expiry_month: 12,
-            expiry_year: 2026,
-        };
+        let card_token = test_card_token();
 
         // Authorize
         let authorized = service
@@ -237,18 +250,9 @@ mod tests {
 
     #[sqlx::test(migrations = "./src/storage/migrations")]
     async fn capture_then_void_flow(pool: PgPool) {
-        let repo = Repository::new(pool.clone());
-        let bank = BankClient::new("http://localhost:8787".to_string());
-        let idempotency = IdempotencyLayer::new(repo.clone());
-        let service = PaymentService::new(repo.clone(), bank.clone(), idempotency);
+        let (_repo, _bank, service) = test_service(pool.clone());
 
-        let card_token = CardToken {
-            card_number: "4111111111111111".to_string(),
-            cvv: "123".to_string(),
-            last_four: "1111".to_string(),
-            expiry_month: 12,
-            expiry_year: 2026,
-        };
+        let card_token = test_card_token();
 
         // Authorize
         let authorized = service
@@ -274,18 +278,9 @@ mod tests {
 
     #[sqlx::test(migrations = "./src/storage/migrations")]
     async fn capture_rejected_when_authorization_expired(pool: PgPool) {
-        let repo = Repository::new(pool.clone());
-        let bank = BankClient::new("http://localhost:8787".to_string());
-        let idempotency = IdempotencyLayer::new(repo.clone());
-        let service = PaymentService::new(repo.clone(), bank.clone(), idempotency);
+        let (repo, _bank, service) = test_service(pool.clone());
 
-        let card_token = CardToken {
-            card_number: "4111111111111111".to_string(),
-            cvv: "123".to_string(),
-            last_four: "1111".to_string(),
-            expiry_month: 12,
-            expiry_year: 2026,
-        };
+        let card_token = test_card_token();
 
         // Authorize
         let authorized = service
@@ -310,11 +305,130 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./src/storage/migrations")]
-    async fn recovery_voids_stale_authorized_payment(pool: PgPool) {
+    async fn authorize_requires_idempotency_key(pool: PgPool) {
+        let (_repo, _bank, service) = test_service(pool.clone());
+
+        // No key (or blank key) is rejected before anything is created.
+        let result = service
+            .authorize(
+                "order-no-key-1".to_string(),
+                "customer-nk-1".to_string(),
+                1000,
+                test_card_token(),
+                None,
+            )
+            .await;
+        assert!(matches!(result, Err(GatewayError::Validation(_))));
+
+        let result = service
+            .authorize(
+                "order-no-key-1".to_string(),
+                "customer-nk-1".to_string(),
+                1000,
+                test_card_token(),
+                Some("   ".to_string()),
+            )
+            .await;
+        assert!(matches!(result, Err(GatewayError::Validation(_))));
+    }
+
+    #[sqlx::test(migrations = "./src/storage/migrations")]
+    async fn duplicate_active_payment_per_order_rejected_then_void_frees_slot(pool: PgPool) {
+        let (_repo, _bank, service) = test_service(pool.clone());
+        let card_token = test_card_token();
+
+        // First authorize occupies the active slot for this order.
+        let first = service
+            .authorize(
+                "order-dup-active-1".to_string(),
+                "customer-dup-1".to_string(),
+                1000,
+                card_token.clone(),
+                Some("key-dup-first".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.state, PaymentState::Authorized);
+
+        // A second authorize for the same order (different key) is rejected:
+        // at most one ACTIVE payment per order.
+        let dup = service
+            .authorize(
+                "order-dup-active-1".to_string(),
+                "customer-dup-1".to_string(),
+                1000,
+                card_token.clone(),
+                Some("key-dup-second".to_string()),
+            )
+            .await;
+        assert!(matches!(dup, Err(GatewayError::DuplicateActivePayment(_))));
+
+        // Replaying the first key still returns the original payment (no insert).
+        let replay = service
+            .authorize(
+                "order-dup-active-1".to_string(),
+                "customer-dup-1".to_string(),
+                1000,
+                card_token.clone(),
+                Some("key-dup-first".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.id, first.id);
+
+        // Voiding frees the slot: a fresh authorize for the same order succeeds.
+        let voided = service.void(first.id, Some("key-dup-void".to_string())).await.unwrap();
+        assert_eq!(voided.state, PaymentState::Voided);
+
+        let second = service
+            .authorize(
+                "order-dup-active-1".to_string(),
+                "customer-dup-1".to_string(),
+                1000,
+                card_token.clone(),
+                Some("key-dup-third".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.state, PaymentState::Authorized);
+        assert_ne!(second.id, first.id);
+    }
+
+    #[sqlx::test(migrations = "./src/storage/migrations")]
+    async fn purge_completed_idempotency_keys_keeps_recent_and_processing(pool: PgPool) {
         let repo = Repository::new(pool.clone());
-        let bank = BankClient::new("http://localhost:8787".to_string());
-        let idempotency = IdempotencyLayer::new(repo.clone());
-        let service = PaymentService::new(repo.clone(), bank.clone(), idempotency);
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(31);
+
+        for (key, status, started_at) in [
+            ("purge-old-completed", "completed", old),
+            ("purge-recent-completed", "completed", now),
+            ("purge-old-processing", "processing", old),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO idempotency_keys (key, request_hash, response_body, status, started_at)
+                VALUES ($1, 'hash', NULL, $2, $3)
+                "#,
+            )
+            .bind(key)
+            .bind(status)
+            .bind(started_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let deleted = repo.purge_completed_idempotency_keys(30 * 24 * 60 * 60).await.unwrap();
+        assert_eq!(deleted, 1);
+        assert!(repo.get_idempotency("purge-old-completed").await.unwrap().is_none());
+        assert!(repo.get_idempotency("purge-recent-completed").await.unwrap().is_some());
+        assert!(repo.get_idempotency("purge-old-processing").await.unwrap().is_some());
+    }
+
+    #[sqlx::test(migrations = "./src/storage/migrations")]
+    async fn recovery_voids_stale_authorized_payment(pool: PgPool) {
+        let (repo, bank, service) = test_service(pool.clone());
 
         // Insert a stale authorized payment directly (bypassing authorize to avoid bank call)
         let payment_id = Uuid::new_v4();

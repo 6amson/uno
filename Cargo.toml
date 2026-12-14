@@ -17,3 +17,4 @@ tracing-subscriber = "0.3.23"
 chrono = { version = "0.4.38", features = ["serde"] }
 uuid = { version = "1.29.2", features = ["serde", "v4"] }
 dotenv = "0.15.0"
+utoipa = { version = "5", features = ["axum_extras", "uuid"] }

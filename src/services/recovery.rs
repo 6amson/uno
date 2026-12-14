@@ -1,12 +1,64 @@
 use crate::storage::repository::{Repository, StuckPayment};
 use crate::bank::client::{BankClient, BankError, CaptureRequest, VoidRequest, RefundRequest};
-use crate::domain::models::PaymentState;
+use crate::domain::models::{Payment, PaymentState};
 use crate::domain::errors::GatewayError;
 use std::collections::HashSet;
 use std::time::Duration;
 use uuid::Uuid;
 
 const RECOVERY_LEASE_SECONDS: i64 = 60;
+
+/// Completed idempotency keys are retained for this long (30 days), then
+/// purged by the recovery cycle. After purging, a client key may be reused
+/// for a new logical request.
+const IDEMPOTENCY_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+/// What to do when the bank permanently rejects a replayed operation.
+enum PermanentAction {
+    /// Clear the inflight marker and delete the client idempotency key (capture/refund).
+    ClearAndDeleteClientKey,
+    /// Mark the payment VOIDED locally (void).
+    MarkVoidedLocally,
+}
+
+/// Shared batch-sweep loop for the recovery sweeps: repeatedly fetch a batch,
+/// process each item once per cycle (deduplicated by `key_of`), and stop when
+/// a fetch returns empty, a partial batch, or only already-seen items — so
+/// transient errors on items that remain in the result set cannot loop forever.
+async fn sweep_batches<T, K, FetchFut, Fetch, ProcessFut, Process>(
+    mut fetch: Fetch,
+    mut process: Process,
+    key_of: fn(&T) -> K,
+    batch_size: i64,
+) -> Result<(), GatewayError>
+where
+    K: Eq + std::hash::Hash + Clone,
+    Fetch: FnMut() -> FetchFut,
+    FetchFut: std::future::Future<Output = Result<Vec<T>, GatewayError>>,
+    Process: FnMut(T) -> ProcessFut,
+    ProcessFut: std::future::Future<Output = Result<(), GatewayError>>,
+{
+    let mut seen: HashSet<K> = HashSet::new();
+    loop {
+        let items = fetch().await?;
+        let batch_len = items.len();
+        if batch_len == 0 {
+            break;
+        }
+        let mut any_new = false;
+        for item in items {
+            if !seen.insert(key_of(&item)) {
+                continue;
+            }
+            any_new = true;
+            process(item).await?;
+        }
+        if !any_new || batch_len < batch_size as usize {
+            break;
+        }
+    }
+    Ok(())
+}
 
 pub struct RecoveryWorker {
     repo: Repository,
@@ -46,6 +98,12 @@ impl RecoveryWorker {
         // ── 3. Sweep stale authorized payments ───────────────────────────
         self.reconcile_stale_authorized_payments().await?;
 
+        // ── 4. Purge completed idempotency keys past the retention window ──
+        let purged = self.repo.purge_completed_idempotency_keys(IDEMPOTENCY_RETENTION_SECONDS).await?;
+        if purged > 0 {
+            tracing::info!("purged {} completed idempotency keys older than {}s", purged, IDEMPOTENCY_RETENTION_SECONDS);
+        }
+
         Ok(())
     }
 
@@ -57,13 +115,35 @@ impl RecoveryWorker {
         match payment.state {
             PaymentState::Pending => {
                 // authorize crashed before completing. We can't re-authorize
-                // without card details, so log the bank_key for manual
-                // reconciliation and clear the inflight marker.
+                // without card details. Mark the attempt FAILED (terminal):
+                // this frees the one-active-payment-per-order slot for a fresh
+                // attempt and appends the audit row, in one transaction that
+                // also clears the inflight marker. The stranded client key is
+                // deleted so the client may retry with it. The bank_key is
+                // logged for manual reconciliation (an authorization may exist
+                // at the bank if the crash happened after the bank responded).
                 tracing::warn!(
-                    "payment {} stuck in PENDING (operation={:?}, bank_key={:?}), cannot re-authorize without card details",
+                    "payment {} stuck in PENDING (operation={:?}, bank_key={:?}), cannot re-authorize without card details; marking FAILED",
                     payment.id, payment.operation, payment.bank_key
                 );
-                let _ = self.repo.clear_inflight(payment.id).await;
+                match self.repo.complete_payment_operation(
+                    payment.id,
+                    Some(PaymentState::Pending),
+                    PaymentState::Failed,
+                    None,
+                    None,
+                    None,
+                ).await {
+                    Ok(_) => {
+                        if let Some(ref client_key) = payment.client_key {
+                            let _ = self.repo.delete_idempotency_key(client_key).await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("payment {} marking FAILED failed ({}); clearing inflight marker only", payment.id, e);
+                        let _ = self.repo.clear_inflight(payment.id).await;
+                    }
+                }
             }
 
             PaymentState::Authorized => {
@@ -94,7 +174,7 @@ impl RecoveryWorker {
             }
 
             // Terminal states — just clear the stale marker.
-            PaymentState::Voided | PaymentState::Refunded => {
+            PaymentState::Voided | PaymentState::Refunded | PaymentState::Failed => {
                 let _ = self.repo.clear_inflight(payment.id).await;
             }
         }
@@ -155,116 +235,125 @@ impl RecoveryWorker {
         }
     }
 
+    /// Shared replay pipeline for capture/void/refund: await the bank call
+    /// (already built with the saved `bank_key` for deduplication), then
+    /// commit on success, apply `permanent` on permanent rejection, or leave
+    /// the inflight marker for lease-expiry retry on transient errors.
+    async fn replay_operation<Resp, Fut>(
+        &self,
+        payment: &StuckPayment,
+        label: &str,
+        bank_ref: String,
+        bank_call: Fut,
+        extract_ref: fn(&Resp) -> String,
+        from: PaymentState,
+        to: PaymentState,
+        permanent: PermanentAction,
+        success_msg: &str,
+    ) where
+        Fut: std::future::Future<Output = Result<Resp, BankError>>,
+    {
+        match bank_call.await {
+            Ok(resp) => {
+                self.commit_recovery_transition(
+                    payment.id,
+                    from,
+                    to,
+                    Some(extract_ref(&resp)),
+                    payment.client_key.as_deref(),
+                    success_msg,
+                ).await;
+            }
+            Err(BankError::Permanent(e)) => match permanent {
+                PermanentAction::ClearAndDeleteClientKey => {
+                    tracing::warn!(
+                        "payment {} {} permanently rejected by bank ({}); clearing inflight for review",
+                        payment.id, label, e
+                    );
+                    self.clear_inflight_and_client_key(payment).await;
+                }
+                PermanentAction::MarkVoidedLocally => {
+                    tracing::warn!(
+                        "payment {} {} permanently rejected ({}); marking VOIDED locally",
+                        payment.id, label, e
+                    );
+                    self.commit_recovery_transition(
+                        payment.id,
+                        from,
+                        to,
+                        Some(bank_ref),
+                        payment.client_key.as_deref(),
+                        "recovery: marked VOIDED locally after permanent bank rejection",
+                    ).await;
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    "payment {} {} transient error ({}); will retry after lease expires",
+                    payment.id, label, e
+                );
+            }
+        }
+    }
+
     async fn replay_capture(&self, payment: &StuckPayment) {
         let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "capture").await else {
             return;
         };
-
-        match self.bank.capture(
-            CaptureRequest { authorization_id: bank_ref, amount: payment.amount_cents },
-            Some(bank_key),
-        ).await {
-            Ok(resp) => {
-                self.commit_recovery_transition(
-                    payment.id,
-                    PaymentState::Authorized,
-                    PaymentState::Captured,
-                    Some(resp.capture_id),
-                    payment.client_key.as_deref(),
-                    "recovery: captured",
-                ).await;
-            }
-            Err(BankError::Permanent(e)) => {
-                tracing::warn!(
-                    "payment {} capture permanently rejected by bank ({}); leaving AUTHORIZED for review",
-                    payment.id, e
-                );
-                self.clear_inflight_and_client_key(payment).await;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "payment {} capture transient error ({}); will retry after lease expires",
-                    payment.id, e
-                );
-            }
-        }
+        self.replay_operation(
+            payment,
+            "capture",
+            bank_ref.clone(),
+            self.bank.capture(
+                CaptureRequest { authorization_id: bank_ref, amount: payment.amount_cents },
+                Some(bank_key),
+            ),
+            |resp| resp.capture_id.clone(),
+            PaymentState::Authorized,
+            PaymentState::Captured,
+            PermanentAction::ClearAndDeleteClientKey,
+            "recovery: captured",
+        ).await;
     }
 
     async fn replay_void(&self, payment: &StuckPayment) {
         let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "void").await else {
             return;
         };
-
-        match self.bank.void(
-            VoidRequest { authorization_id: bank_ref.clone() },
-            Some(bank_key),
-        ).await {
-            Ok(resp) => {
-                self.commit_recovery_transition(
-                    payment.id,
-                    PaymentState::Authorized,
-                    PaymentState::Voided,
-                    Some(resp.void_id),
-                    payment.client_key.as_deref(),
-                    "recovery: voided",
-                ).await;
-            }
-            Err(BankError::Permanent(e)) => {
-                tracing::warn!(
-                    "payment {} void permanently rejected ({}); marking VOIDED locally",
-                    payment.id, e
-                );
-                self.commit_recovery_transition(
-                    payment.id,
-                    PaymentState::Authorized,
-                    PaymentState::Voided,
-                    Some(bank_ref),
-                    payment.client_key.as_deref(),
-                    "recovery: marked VOIDED locally after permanent bank rejection",
-                ).await;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "payment {} void transient error ({}); will retry after lease expires",
-                    payment.id, e
-                );
-            }
-        }
+        self.replay_operation(
+            payment,
+            "void",
+            bank_ref.clone(),
+            self.bank.void(
+                VoidRequest { authorization_id: bank_ref },
+                Some(bank_key),
+            ),
+            |resp| resp.void_id.clone(),
+            PaymentState::Authorized,
+            PaymentState::Voided,
+            PermanentAction::MarkVoidedLocally,
+            "recovery: voided",
+        ).await;
     }
 
     async fn replay_refund(&self, payment: &StuckPayment) {
         let Some((bank_key, bank_ref)) = self.extract_replay_keys(payment, "refund").await else {
             return;
         };
-
-        match self.bank.refund(
-            RefundRequest { capture_id: bank_ref, amount: payment.amount_cents },
-            Some(bank_key),
-        ).await {
-            Ok(resp) => {
-                self.commit_recovery_transition(
-                    payment.id,
-                    PaymentState::Captured,
-                    PaymentState::Refunded,
-                    Some(resp.refund_id),
-                    payment.client_key.as_deref(),
-                    "recovery: refunded",
-                ).await;
-            }
-            Err(BankError::Permanent(e)) => {
-                tracing::warn!(
-                    "payment {} refund permanently rejected by bank ({}); clearing inflight for review",
-                    payment.id, e
-                );
-                self.clear_inflight_and_client_key(payment).await;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "payment {} refund transient error ({}); will retry after lease expires",
-                    payment.id, e
-                );
-            }
-        }
+        self.replay_operation(
+            payment,
+            "refund",
+            bank_ref.clone(),
+            self.bank.refund(
+                RefundRequest { capture_id: bank_ref, amount: payment.amount_cents },
+                Some(bank_key),
+            ),
+            |resp| resp.refund_id.clone(),
+            PaymentState::Captured,
+            PaymentState::Refunded,
+            PermanentAction::ClearAndDeleteClientKey,
+            "recovery: refunded",
+        ).await;
     }
 
     /// Sweep AUTHORIZED payments older than the TTL (default 7 days).
@@ -274,21 +363,9 @@ impl RecoveryWorker {
         const BATCH: i64 = 100;
         const STALE_SECONDS: i64 = 604_800; // 7 days
 
-        let mut seen: HashSet<Uuid> = HashSet::new();
-
-        loop {
-            let payments = self.repo.list_stale_authorized(STALE_SECONDS, BATCH).await?;
-            let batch_len = payments.len();
-            if batch_len == 0 {
-                break;
-            }
-
-            let mut any_new = false;
-            for payment in payments {
-                if !seen.insert(payment.id) {
-                    continue;
-                }
-                any_new = true;
+        sweep_batches(
+            || self.repo.list_stale_authorized(STALE_SECONDS, BATCH),
+            async move |payment: Payment| {
 
                 tracing::warn!(
                     "payment {} ({}) authorized at {:?}, age exceeds {}s; voiding at bank",
@@ -350,14 +427,12 @@ impl RecoveryWorker {
                         ).await;
                     }
                 }
-            }
-
-            if !any_new || batch_len < BATCH as usize {
-                break;
-            }
-        }
-
-        Ok(())
+                Ok(())
+            },
+            |payment: &Payment| payment.id,
+            BATCH,
+        )
+        .await
     }
 
     /// Process stranded idempotency keys in batches. For each key stuck in
@@ -369,21 +444,9 @@ impl RecoveryWorker {
         const BATCH: i64 = 100;
         const STALE_SECONDS: i64 = 300; // 5 minutes
 
-        let mut seen: HashSet<String> = HashSet::new();
-
-        loop {
-            let keys = self.repo.list_stale_processing_keys(STALE_SECONDS, BATCH).await?;
-            let batch_len = keys.len();
-            if batch_len == 0 {
-                break;
-            }
-
-            let mut any_new = false;
-            for (key, payment_id, order_id, _request_hash, _started_at, operation) in keys {
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                any_new = true;
+        sweep_batches(
+            || self.repo.list_stale_processing_keys(STALE_SECONDS, BATCH),
+            async move |(key, payment_id, order_id, _request_hash, _started_at, operation)| {
 
                 let payment = match payment_id {
                     Some(id) => self.repo.get_payment(id).await?,
@@ -394,7 +457,8 @@ impl RecoveryWorker {
                 };
 
                 let succeeded_payment = match (operation.as_deref(), payment) {
-                    (Some("authorize") | None, Some(p)) if p.state != PaymentState::Pending => Some(p),
+                    (Some("authorize") | None, Some(p))
+                        if matches!(p.state, PaymentState::Authorized | PaymentState::Captured | PaymentState::Refunded | PaymentState::Voided) => Some(p),
                     (Some("capture"), Some(p))
                         if matches!(p.state, PaymentState::Captured | PaymentState::Refunded) => Some(p),
                     (Some("void"), Some(p)) if p.state == PaymentState::Voided => Some(p),
@@ -414,13 +478,11 @@ impl RecoveryWorker {
                         }
                     }
                 }
-            }
-
-            if !any_new || batch_len < BATCH as usize {
-                break;
-            }
-        }
-
-        Ok(())
+                Ok(())
+            },
+            |item| item.0.clone(),
+            BATCH,
+        )
+        .await
     }
 }

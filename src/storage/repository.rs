@@ -33,8 +33,12 @@ impl Repository {
     }
 
     /// Insert a brand-new payment receipt in PENDING state.
+    ///
+    /// Enforces at most one ACTIVE payment per `order_id` via the partial
+    /// unique index `idx_payments_one_active_per_order` (migration 0009):
+    /// a violation surfaces as `DuplicateActivePayment`, not a raw storage error.
     pub async fn create_payment(&self, payment: &Payment) -> Result<(), GatewayError> {
-        sqlx::query(
+        match sqlx::query(
             r#"
             INSERT INTO payments (
                 id, order_id, customer_id, amount_cents, currency,
@@ -55,8 +59,16 @@ impl Repository {
         .bind(payment.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| GatewayError::Storage(e.to_string()))?;
-        Ok(())
+        {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(ref db))
+                if db.code().as_deref() == Some("23505")
+                    && db.constraint() == Some("idx_payments_one_active_per_order") =>
+            {
+                Err(GatewayError::DuplicateActivePayment(payment.order_id.clone()))
+            }
+            Err(e) => Err(GatewayError::Storage(e.to_string())),
+        }
     }
 
     /// Fetch a single payment by its internal UUID.
@@ -440,6 +452,30 @@ impl Repository {
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Purge completed idempotency keys started more than
+    /// `older_than_seconds` ago. Completed keys are otherwise retained
+    /// forever; after purging, the client key may be reused for a new
+    /// logical request. Returns the number of rows deleted.
+    /// `processing` keys are never touched here (recovery reconciles those).
+    pub async fn purge_completed_idempotency_keys(
+        &self,
+        older_than_seconds: i64,
+    ) -> Result<u64, GatewayError> {
+        let deleted = sqlx::query(
+            r#"
+            DELETE FROM idempotency_keys
+            WHERE status = 'completed'
+              AND started_at < NOW() - ($1 * interval '1 second')
+            "#,
+        )
+        .bind(older_than_seconds)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| GatewayError::Storage(e.to_string()))?
+        .rows_affected();
+        Ok(deleted)
     }
 
     /// Set the authorized_at timestamp on a payment.

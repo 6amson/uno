@@ -5,8 +5,9 @@ use crate::domain::errors::GatewayError;
 use crate::domain::models::{CardToken, Payment};
 use uuid::Uuid;
 use tracing::error;
+use utoipa::OpenApi;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ErrorResponse {
     pub error: String,
 }
@@ -15,7 +16,7 @@ fn gateway_err_to_http(context: &str, err: GatewayError) -> (StatusCode, Json<Er
     let status = match &err {
         GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
         GatewayError::InvalidTransition { .. } | GatewayError::Validation(_) => StatusCode::BAD_REQUEST,
-        GatewayError::IdempotencyConflict => StatusCode::CONFLICT,
+        GatewayError::IdempotencyConflict | GatewayError::DuplicateActivePayment(_) => StatusCode::CONFLICT,
         GatewayError::Bank(_) => StatusCode::BAD_GATEWAY,
         GatewayError::Storage(_) | GatewayError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -23,7 +24,7 @@ fn gateway_err_to_http(context: &str, err: GatewayError) -> (StatusCode, Json<Er
     (status, Json(ErrorResponse { error: err.to_string() }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct AuthorizeRequest {
     pub order_id: String,
     pub customer_id: String,
@@ -35,13 +36,13 @@ pub struct AuthorizeRequest {
     pub card_expiry_year: u16,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct AuthorizeResponse {
     pub payment_id: String,
     pub state: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct PaymentSummary {
     pub payment_id: String,
     pub order_id: String,
@@ -68,6 +69,20 @@ impl From<Payment> for PaymentSummary {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/payments/authorize",
+    params(("Idempotency-Key" = String, Header, description = "Required idempotency key (one per logical authorize attempt; reuse on retries)")),
+    request_body = AuthorizeRequest,
+    responses(
+        (status = 200, description = "Authorization created", body = AuthorizeResponse),
+        (status = 400, description = "Validation or invalid transition error", body = ErrorResponse),
+        (status = 409, description = "Idempotency conflict or active payment already exists for this order", body = ErrorResponse),
+        (status = 502, description = "Bank error", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -106,61 +121,165 @@ fn idempotency_key_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Shared boilerplate for capture/void/refund: run a transition
+/// (`200` on success) and map any gateway error with the given context.
+async fn run_transition(
+    fut: impl std::future::Future<Output = Result<Payment, GatewayError>>,
+    context: String,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    fut.await
+        .map(|_| StatusCode::OK)
+        .map_err(|e| gateway_err_to_http(&context, e))
+}
+
+/// Shared `404` mapping for single-payment lookups.
+fn payment_or_404(payment: Option<Payment>) -> Result<Payment, (StatusCode, Json<ErrorResponse>)> {
+    payment.ok_or((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "not found".into() })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/payments/{id}/capture",
+    params(
+        ("id" = Uuid, Path, description = "Payment ID"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional idempotency key"),
+    ),
+    responses(
+        (status = 200, description = "Captured"),
+        (status = 400, description = "Validation or invalid transition error", body = ErrorResponse),
+        (status = 404, description = "Payment not found", body = ErrorResponse),
+        (status = 409, description = "Idempotency conflict", body = ErrorResponse),
+        (status = 502, description = "Bank error", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn capture(
     State(state): State<AppState>,
     Path(payment_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let idempotency_key = idempotency_key_from_headers(&headers);
-    state.service.capture(payment_id, idempotency_key).await
-        .map(|_| StatusCode::OK)
-        .map_err(|e| gateway_err_to_http(&format!("capture failed for payment {}", payment_id), e))
+    run_transition(
+        state.service.capture(payment_id, idempotency_key),
+        format!("capture failed for payment {}", payment_id),
+    ).await
 }
 
+#[utoipa::path(
+    post,
+    path = "/payments/{id}/void",
+    params(
+        ("id" = Uuid, Path, description = "Payment ID"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional idempotency key"),
+    ),
+    responses(
+        (status = 200, description = "Voided"),
+        (status = 400, description = "Validation or invalid transition error", body = ErrorResponse),
+        (status = 404, description = "Payment not found", body = ErrorResponse),
+        (status = 409, description = "Idempotency conflict", body = ErrorResponse),
+        (status = 502, description = "Bank error", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn void_payment(
     State(state): State<AppState>,
     Path(payment_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let idempotency_key = idempotency_key_from_headers(&headers);
-    state.service.void(payment_id, idempotency_key).await
-        .map(|_| StatusCode::OK)
-        .map_err(|e| gateway_err_to_http(&format!("void failed for payment {}", payment_id), e))
+    run_transition(
+        state.service.void(payment_id, idempotency_key),
+        format!("void failed for payment {}", payment_id),
+    ).await
 }
 
+#[utoipa::path(
+    post,
+    path = "/payments/{id}/refund",
+    params(
+        ("id" = Uuid, Path, description = "Payment ID"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional idempotency key"),
+    ),
+    responses(
+        (status = 200, description = "Refunded"),
+        (status = 400, description = "Validation or invalid transition error", body = ErrorResponse),
+        (status = 404, description = "Payment not found", body = ErrorResponse),
+        (status = 409, description = "Idempotency conflict", body = ErrorResponse),
+        (status = 502, description = "Bank error", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn refund(
     State(state): State<AppState>,
     Path(payment_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let idempotency_key = idempotency_key_from_headers(&headers);
-    state.service.refund(payment_id, idempotency_key).await
-        .map(|_| StatusCode::OK)
-        .map_err(|e| gateway_err_to_http(&format!("refund failed for payment {}", payment_id), e))
+    run_transition(
+        state.service.refund(payment_id, idempotency_key),
+        format!("refund failed for payment {}", payment_id),
+    ).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/payments/{id}",
+    params(("id" = Uuid, Path, description = "Payment ID")),
+    responses(
+        (status = 200, description = "Payment details", body = PaymentSummary),
+        (status = 404, description = "Payment not found", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn get_payment(
     State(state): State<AppState>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<PaymentSummary>, (StatusCode, Json<ErrorResponse>)> {
-    let payment = state.service.get(payment_id).await
-        .map_err(|e| gateway_err_to_http(&format!("get_payment failed for {}", payment_id), e))?
-        .ok_or((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "not found".into() })))?;
+    let payment = payment_or_404(
+        state.service.get(payment_id).await
+            .map_err(|e| gateway_err_to_http(&format!("get_payment failed for {}", payment_id), e))?,
+    )?;
 
     Ok(Json(payment.into()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/orders/{order_id}/payments",
+    params(("order_id" = String, Path, description = "Merchant order ID")),
+    responses(
+        (status = 200, description = "Payment for order", body = PaymentSummary),
+        (status = 404, description = "Payment not found", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn get_by_order(
     State(state): State<AppState>,
     Path(order_id): Path<String>,
 ) -> Result<Json<PaymentSummary>, (StatusCode, Json<ErrorResponse>)> {
-    let payment = state.service.get_by_order(&order_id).await
-        .map_err(|e| gateway_err_to_http(&format!("get_by_order failed for {}", order_id), e))?
-        .ok_or((StatusCode::NOT_FOUND, Json(ErrorResponse { error: "not found".into() })))?;
+    let payment = payment_or_404(
+        state.service.get_by_order(&order_id).await
+            .map_err(|e| gateway_err_to_http(&format!("get_by_order failed for {}", order_id), e))?,
+    )?;
 
     Ok(Json(payment.into()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/customers/{customer_id}/payments",
+    params(("customer_id" = String, Path, description = "Customer ID")),
+    responses(
+        (status = 200, description = "Payments for customer", body = Vec<PaymentSummary>),
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+    ),
+    tag = "payments",
+)]
 pub async fn list_by_customer(
     State(state): State<AppState>,
     Path(customer_id): Path<String>,
@@ -171,394 +290,38 @@ pub async fn list_by_customer(
     Ok(Json(payments.into_iter().map(Into::into).collect()))
 }
 
-/// Serve the OpenAPI JSON specification.
-pub async fn openapi_spec() -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "openapi": "3.0.3",
-        "info": {
-            "title": "Uno Payment Gateway",
-            "description": "Payment gateway with idempotency, state machine transitions, and crash recovery",
-            "version": "0.1.0"
-        },
-        "servers": [
-            {
-                "url": "http://localhost:8080",
-                "description": "Local development server"
-            }
-        ],
-        "tags": [
-            {
-                "name": "payments",
-                "description": "Payment authorization, capture, void, and refund operations"
-            }
-        ],
-        "paths": {
-            "/payments/authorize": {
-                "post": {
-                    "tags": ["payments"],
-                    "summary": "Authorize a payment",
-                    "parameters": [
-                        {
-                            "name": "Idempotency-Key",
-                            "in": "header",
-                            "required": false,
-                            "schema": {
-                                "type": "string"
-                            },
-                            "description": "Idempotency key for idempotent requests"
-                        }
-                    ],
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {
-                                    "$ref": "#/components/schemas/AuthorizeRequest"
-                                }
-                            }
-                        }
-                    },
-                    "responses": {
-                        "200": {
-                            "description": "Payment authorized",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/AuthorizeResponse"
-                                    }
-                                }
-                            }
-                        },
-                        "400": {
-                            "description": "Bad request (validation error)",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
-                        },
-                        "409": {
-                            "description": "Idempotency key conflict",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
-                        },
-                        "502": {
-                            "description": "Upstream bank error",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
-                        },
-                        "500": {
-                            "description": "Internal server error",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/ErrorResponse"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            "/payments/{id}/capture": {
-                "post": {
-                    "tags": ["payments"],
-                    "summary": "Capture an authorized payment",
-                    "parameters": [
-                        {
-                            "name": "id",
-                            "in": "path",
-                            "required": true,
-                            "schema": {
-                                "type": "string",
-                                "format": "uuid"
-                            }
-                        },
-                        {
-                            "name": "Idempotency-Key",
-                            "in": "header",
-                            "required": false,
-                            "schema": {
-                                "type": "string"
-                            },
-                            "description": "Idempotency key for idempotent requests"
-                        }
-                    ],
-                    "responses": {
-                        "200": { "description": "Payment captured" },
-                        "400": {
-                            "description": "Invalid state transition",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "404": {
-                            "description": "Payment not found",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "409": {
-                            "description": "Idempotency key conflict",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "502": {
-                            "description": "Upstream bank error or expired authorization",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        }
-                    }
-                }
-            },
-            "/payments/{id}/void": {
-                "post": {
-                    "tags": ["payments"],
-                    "summary": "Void an authorized payment",
-                    "parameters": [
-                        {
-                            "name": "id",
-                            "in": "path",
-                            "required": true,
-                            "schema": {
-                                "type": "string",
-                                "format": "uuid"
-                            }
-                        },
-                        {
-                            "name": "Idempotency-Key",
-                            "in": "header",
-                            "required": false,
-                            "schema": {
-                                "type": "string"
-                            },
-                            "description": "Idempotency key for idempotent requests"
-                        }
-                    ],
-                    "responses": {
-                        "200": { "description": "Payment voided" },
-                        "400": {
-                            "description": "Invalid state transition",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "404": {
-                            "description": "Payment not found",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "409": {
-                            "description": "Idempotency key conflict",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "502": {
-                            "description": "Upstream bank error",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        }
-                    }
-                }
-            },
-            "/payments/{id}/refund": {
-                "post": {
-                    "tags": ["payments"],
-                    "summary": "Refund a captured payment",
-                    "parameters": [
-                        {
-                            "name": "id",
-                            "in": "path",
-                            "required": true,
-                            "schema": {
-                                "type": "string",
-                                "format": "uuid"
-                            }
-                        },
-                        {
-                            "name": "Idempotency-Key",
-                            "in": "header",
-                            "required": false,
-                            "schema": {
-                                "type": "string"
-                            },
-                            "description": "Idempotency key for idempotent requests"
-                        }
-                    ],
-                    "responses": {
-                        "200": { "description": "Payment refunded" },
-                        "400": {
-                            "description": "Invalid state transition",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "404": {
-                            "description": "Payment not found",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "409": {
-                            "description": "Idempotency key conflict",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        },
-                        "502": {
-                            "description": "Upstream bank error",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
-                        }
-                    }
-                }
-            },
-            "/payments/{id}": {
-                "get": {
-                    "tags": ["payments"],
-                    "summary": "Get a payment",
-                    "parameters": [
-                        {
-                            "name": "id",
-                            "in": "path",
-                            "required": true,
-                            "schema": {
-                                "type": "string",
-                                "format": "uuid"
-                            }
-                        }
-                    ],
-                    "responses": {
-                        "200": {
-                            "description": "Payment details",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/PaymentSummary"
-                                    }
-                                }
-                            }
-                        },
-                        "404": {
-                            "description": "Payment not found"
-                        }
-                    }
-                }
-            },
-            "/orders/{order_id}/payments": {
-                "get": {
-                    "tags": ["payments"],
-                    "summary": "Get payment by order ID",
-                    "parameters": [
-                        {
-                            "name": "order_id",
-                            "in": "path",
-                            "required": true,
-                            "schema": {
-                                "type": "string"
-                            }
-                        }
-                    ],
-                    "responses": {
-                        "200": {
-                            "description": "Payment details",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "$ref": "#/components/schemas/PaymentSummary"
-                                    }
-                                }
-                            }
-                        },
-                        "404": {
-                            "description": "Payment not found"
-                        }
-                    }
-                }
-            },
-            "/customers/{customer_id}/payments": {
-                "get": {
-                    "tags": ["payments"],
-                    "summary": "List payments by customer ID",
-                    "parameters": [
-                        {
-                            "name": "customer_id",
-                            "in": "path",
-                            "required": true,
-                            "schema": {
-                                "type": "string"
-                            }
-                        }
-                    ],
-                    "responses": {
-                        "200": {
-                            "description": "List of payments",
-                            "content": {
-                                "application/json": {
-                                    "schema": {
-                                        "type": "array",
-                                        "items": {
-                                            "$ref": "#/components/schemas/PaymentSummary"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        "components": {
-            "schemas": {
-                "AuthorizeRequest": {
-                    "type": "object",
-                    "required": ["order_id", "customer_id", "amount_cents", "card_number", "cvv", "card_last_four", "card_expiry_month", "card_expiry_year"],
-                    "properties": {
-                        "order_id": { "type": "string", "description": "Order identifier" },
-                        "customer_id": { "type": "string", "description": "Customer identifier" },
-                        "amount_cents": { "type": "integer", "description": "Amount in cents", "example": 1000 },
-                        "card_number": { "type": "string", "description": "Card number", "example": "4111111111111111" },
-                        "cvv": { "type": "string", "description": "Card CVV", "example": "123" },
-                        "card_last_four": { "type": "string", "description": "Last four digits", "example": "1111" },
-                        "card_expiry_month": { "type": "integer", "description": "Expiry month", "example": 12 },
-                        "card_expiry_year": { "type": "integer", "description": "Expiry year", "example": 2026 }
-                    }
-                },
-                "AuthorizeResponse": {
-                    "type": "object",
-                    "properties": {
-                        "payment_id": { "type": "string", "description": "Payment UUID" },
-                        "state": { "type": "string", "description": "Payment state" }
-                    }
-                },
-                "PaymentSummary": {
-                    "type": "object",
-                    "properties": {
-                        "payment_id": { "type": "string", "description": "Payment UUID" },
-                        "order_id": { "type": "string", "description": "Order identifier" },
-                        "customer_id": { "type": "string", "description": "Customer identifier" },
-                        "amount_cents": { "type": "integer", "description": "Amount in cents" },
-                        "currency": { "type": "string", "description": "Currency code", "example": "USD" },
-                        "state": { "type": "string", "description": "Payment state" },
-                        "bank_reference": { "type": "string", "nullable": true, "description": "Bank reference" },
-                        "last_four": { "type": "string", "nullable": true, "description": "Card last four digits" }
-                    }
-                },
-                "ErrorResponse": {
-                    "type": "object",
-                    "required": ["error"],
-                    "properties": {
-                        "error": { "type": "string", "description": "Error message" }
-                    }
-                }
-            },
-            "parameters": {
-                "IdempotencyKey": {
-                    "name": "Idempotency-Key",
-                    "in": "header",
-                    "description": "Idempotency key for idempotent requests",
-                    "required": false,
-                    "schema": {
-                        "type": "string"
-                    }
-                }
-            }
-        }
-    }))
+/// OpenAPI documentation derived from the handler `#[utoipa::path]` annotations
+/// and DTO schemas above — single source of truth, no hand-written spec JSON.
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        authorize,
+        capture,
+        void_payment,
+        refund,
+        get_payment,
+        get_by_order,
+        list_by_customer
+    ),
+    components(schemas(
+        AuthorizeRequest,
+        AuthorizeResponse,
+        PaymentSummary,
+        ErrorResponse
+    )),
+    info(
+        title = "Uno Payment Gateway",
+        description = "Payment gateway with idempotency, state machine transitions, and crash recovery",
+        version = "0.1.0"
+    ),
+    servers((url = "http://localhost:8080", description = "Local development server")),
+    tags((name = "payments", description = "Payment lifecycle operations"))
+)]
+struct ApiDoc;
+
+/// Serve the OpenAPI JSON specification (generated by utoipa).
+pub async fn openapi_spec() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
 }
 
 /// Serve the Swagger UI HTML page.

@@ -151,6 +151,11 @@ impl BankClient {
         resp.json::<Resp>().await.map_err(BankError::Client)
     }
 
+    /// Exponential backoff for retry attempt `attempt` (0-based): 100ms, 200ms, 400ms, ...
+    fn backoff_delay(attempt: u32) -> Duration {
+        Duration::from_millis(100 * (2u64.pow(attempt)))
+    }
+
     /// Retry transient failures (HTTP 5xx, 408, timeouts, connection errors).
     /// Permanent failures (4xx) surface as BankError::Permanent without retrying.
     async fn retry<F, Fut>(&self, req: F) -> Result<reqwest::Response, BankError>
@@ -165,8 +170,7 @@ impl BankClient {
                     let status = resp.status();
                     if status.is_server_error() || status.as_u16() == 408 {
                         last_err = Some(BankError::Transient(format!("HTTP {}", status)));
-                        let backoff = Duration::from_millis(100 * (2u64.pow(attempt)));
-                        tokio::time::sleep(backoff).await;
+                        tokio::time::sleep(Self::backoff_delay(attempt)).await;
                         continue;
                     }
                     if status.is_client_error() {

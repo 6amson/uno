@@ -11,7 +11,9 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub enum IdempotencyOutcome {
     /// This caller won the reservation and should proceed to process the request.
-    Reserved,
+    /// Carries the request hash computed at reservation time so callers can
+    /// populate the cache on completion without recomputing it.
+    Reserved(String),
     /// The key was already completed with the same request hash; replay the cached response.
     Replay(String),
 }
@@ -71,7 +73,7 @@ impl IdempotencyLayer {
 
     /// Called by the service before processing.
     ///
-    /// Returns `Ok(IdempotencyOutcome::Reserved)` if this caller owns the key
+    /// Returns `Ok(IdempotencyOutcome::Reserved(hash))` if this caller owns the key
     /// and should process the request, or `Ok(IdempotencyOutcome::Replay(body))`
     /// if the key was already completed with the same request hash.
     ///
@@ -107,7 +109,7 @@ impl IdempotencyLayer {
             .reserve_idempotency(key, &request_hash, order_id, operation, payment_id)
             .await?;
         if won {
-            return Ok(IdempotencyOutcome::Reserved);
+            return Ok(IdempotencyOutcome::Reserved(request_hash));
         }
 
         // 3. Lost the race: check Postgres immediately (in case the key was
@@ -151,7 +153,7 @@ impl IdempotencyLayer {
                     .reserve_idempotency(key, &request_hash, order_id, operation, payment_id)
                     .await?;
                 if won {
-                    return Ok(IdempotencyOutcome::Reserved);
+                    return Ok(IdempotencyOutcome::Reserved(request_hash));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -175,28 +177,6 @@ impl IdempotencyLayer {
                 }
             }
         }
-    }
-
-    /// Persist the completed response to Postgres first (source of truth), then
-    /// write-through to memory. Call this after the request has been fully processed.
-    #[allow(dead_code)]
-    pub async fn complete(
-        &self,
-        key: &str,
-        request_hash: &str,
-        payment_id: Option<Uuid>,
-        response_body: &str,
-    ) -> Result<(), GatewayError> {
-        self.repo.complete_idempotency(key, payment_id, response_body).await?;
-
-        let entry = CacheEntry {
-            request_hash: request_hash.to_string(),
-            response_body: response_body.to_string(),
-            expires_at: Self::now_seconds() + self.ttl_seconds,
-        };
-        self.evict_if_full().await;
-        self.cache.lock().await.insert(key.to_string(), entry);
-        Ok(())
     }
 
     /// Populate the in-memory cache after the DB write has already been committed

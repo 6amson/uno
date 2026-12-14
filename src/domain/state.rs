@@ -8,8 +8,11 @@ use crate::domain::errors::GatewayError;
 ///   AUTHORIZED   -> CAPTURED     (capture)
 ///   CAPTURED     -> REFUNDED     (refund)
 ///   AUTHORIZED   -> VOIDED       (void)
+///   PENDING      -> FAILED       (authorize bank failure / stuck recovery)
 ///
-/// Every other transition is rejected.
+/// Every other transition is rejected. FAILED, VOIDED and REFUNDED are
+/// terminal; a new payment attempt for the same order may follow them
+/// (see the one-active-payment-per-order index in migration 0009).
 pub struct StateMachine;
 
 impl StateMachine {
@@ -19,7 +22,8 @@ impl StateMachine {
             (PaymentState::Pending, PaymentState::Authorized) |
             (PaymentState::Authorized, PaymentState::Captured) |
             (PaymentState::Captured, PaymentState::Refunded) |
-            (PaymentState::Authorized, PaymentState::Voided)
+            (PaymentState::Authorized, PaymentState::Voided) |
+            (PaymentState::Pending, PaymentState::Failed)
         )
     }
 
@@ -47,6 +51,7 @@ mod tests {
         assert!(StateMachine::allowed(PaymentState::Authorized, PaymentState::Captured));
         assert!(StateMachine::allowed(PaymentState::Captured, PaymentState::Refunded));
         assert!(StateMachine::allowed(PaymentState::Authorized, PaymentState::Voided));
+        assert!(StateMachine::allowed(PaymentState::Pending, PaymentState::Failed));
 
         assert_eq!(
             StateMachine::transition(PaymentState::Pending, PaymentState::Authorized).unwrap(),
@@ -82,5 +87,8 @@ mod tests {
         assert!(!StateMachine::allowed(PaymentState::Refunded, PaymentState::Voided));
         assert!(!StateMachine::allowed(PaymentState::Voided, PaymentState::Refunded));
         assert!(!StateMachine::allowed(PaymentState::Refunded, PaymentState::Captured));
+        assert!(!StateMachine::allowed(PaymentState::Failed, PaymentState::Authorized));
+        assert!(!StateMachine::allowed(PaymentState::Failed, PaymentState::Pending));
+        assert!(!StateMachine::allowed(PaymentState::Authorized, PaymentState::Failed));
     }
 }

@@ -11,6 +11,10 @@ pub enum PaymentState {
     Captured,
     Refunded,
     Voided,
+    /// Terminal: authorization attempt failed before succeeding (bank
+    /// declined/errored, or a stuck PENDING authorize abandoned by recovery).
+    /// Frees the one-active-payment-per-order slot for a new attempt.
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
