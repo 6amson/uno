@@ -27,6 +27,12 @@ cargo run
 
 Migrations run automatically on startup.
 
+> **Setup note:** the mock bank is a separate service and must be running at
+> `BANK_URL` (default `http://localhost:8787`) before authorize/capture/void/refund
+> will succeed — clone and run it from the [Mock Bank API](https://github.com/benx421/payment-gateway/tree/main/bank) repo linked above. The gateway itself only listens on `LISTEN_ADDR`.
+>
+> Quick demo of the concurrency guarantees: `cargo run --example race_test -- 3` (authorizes fresh payments and races capture vs void — exactly one wins each run).
+
 ## Endpoints
 
 Condensed quick reference — canonical detailed table (body/headers per route):
