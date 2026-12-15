@@ -81,7 +81,7 @@ Each operation (authorize, capture, void, refund) operates on its own idempotenc
   the first request completes
 - Memory cache (per-instance, 30-minute TTL, 100k entry cap) populated immediately after post-bank database commit
 - Postgres is the source of truth; completed keys are purged by the recovery
-  worker 30 days after they started (after purging, a client key may be reused)
+  worker 30 days after completion (after purging, a client key may be reused)
 
 ### Crash Safety & Atomic Commit
 Post-bank database writes are executed inside a single transaction (`Repository::complete_payment_operation`), removing failure windows between state updating and idempotency completion.
@@ -126,6 +126,12 @@ Payments with an `inflight` marker older than 5 minutes (`list_stuck(300)`):
 - `PENDING` → cannot re-authorize (no full card details stored). Marked
   `FAILED` (bank key logged for manual reconciliation), inflight marker
   cleared, stranded client key deleted — freeing the order's active slot.
+  A separate sweep also fails stale `PENDING` rows that have **no** inflight
+  marker at all (crashed before the marker was written) and deletes their
+  linked `processing` key, so they cannot squat on the slot forever.
+- Concurrent transitions on the same payment are serialized before any bank
+  call by a compare-and-set inflight claim (expected state + 60s lease):
+  the loser gets `409 TransitionInProgress` without touching the bank.
 - `AUTHORIZED` + `operation="capture"` → replay `bank.capture(..., bank_key)`. Bank deduplicates using the internal key; on success, atomically transition to `CAPTURED`. On permanent bank rejection, clear inflight + client key; on transient error, leave for retry after the lease expires.
 - `AUTHORIZED` + `operation="void"` → replay `bank.void(..., bank_key)`. Bank deduplicates; on success, transition to `VOIDED`. On permanent bank rejection, mark `VOIDED` locally; on transient error, leave for retry after the lease expires.
 - `CAPTURED` + `operation="refund"` → replay `bank.refund(..., bank_key)`. Bank deduplicates; on success, transition to `REFUNDED`. On permanent bank rejection, clear the inflight marker and delete the client key; on transient error, leave for retry after the lease expires.
@@ -190,7 +196,8 @@ Managed via SQLx migrations in `src/storage/migrations/`:
 | `0006_inflight_operation.sql` | Add `operation` and `bank_key` to `inflight` table |
 | `0007_idempotency_operation_and_inflight_lease.sql` | Add `operation` to `idempotency_keys`; `locked_until` and `client_key` to `inflight` |
 | `0008_failed_state.sql` | Add `FAILED` value to `payment_state` enum |
-| `0009_one_active_payment_per_order.sql` | Mark older duplicate active rows `FAILED`, then partial unique index: one active (`PENDING`/`AUTHORIZED`/`CAPTURED`) payment per `order_id` |
+| `0009_one_active_payment_per_order.sql` | Mark older duplicate active rows `FAILED`, then partial unique index: one active (`PENDING`/`AUTHORIZED`/`CAPTURED`) payment per `order_id`. Note: dedupe assumes the newest active row per order is the valid attempt (pre-constraint duplicates only) |
+| `0010_idempotency_completed_at.sql` | Add `completed_at` to `idempotency_keys` (backfilled from `started_at`); retention purge measures age from completion |
 
 ### Tables
 - `payments` — core payment records with state, bank reference, timestamps
@@ -250,7 +257,9 @@ The authorize/capture/refund flow tests additionally require the bank at `localh
 - Recovery reconciles stranded `processing` idempotency key
 - Recovery voids stale authorized payment
 - Authorize without an idempotency key is rejected; second active authorize for the same order is rejected (`DuplicateActivePayment`), and voiding frees the slot
-- Completed idempotency-key purge keeps recent and `processing` keys
+- Completed idempotency-key purge keeps recent, recently-completed, and `processing` keys
+- Stale `PENDING` without inflight marker is listed and frees the order slot when failed
+- Inflight CAS claim: only one transition wins; others lose until lease expiry
 
 ## 10. Configuration
 

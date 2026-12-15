@@ -92,13 +92,19 @@ impl RecoveryWorker {
             self.recover_single(&payment).await;
         }
 
-        // ── 2. Reconcile stranded idempotency keys ────────────────────────
+        // ── 2. Fail stale PENDING authorizations with no inflight marker ──
+        // (crashed between payment insert and inflight claim, or marker
+        // cleared by a failed cleanup — invisible to list_stuck, but squatting
+        // on the one-active-payment-per-order slot)
+        self.fail_stale_pending_payments().await?;
+
+        // ── 3. Reconcile stranded idempotency keys ────────────────────────
         self.reconcile_stale_idempotency_keys().await?;
 
-        // ── 3. Sweep stale authorized payments ───────────────────────────
+        // ── 4. Sweep stale authorized payments ───────────────────────────
         self.reconcile_stale_authorized_payments().await?;
 
-        // ── 4. Purge completed idempotency keys past the retention window ──
+        // ── 5. Purge completed idempotency keys past the retention window ──
         let purged = self.repo.purge_completed_idempotency_keys(IDEMPOTENCY_RETENTION_SECONDS).await?;
         if purged > 0 {
             tracing::info!("purged {} completed idempotency keys older than {}s", purged, IDEMPOTENCY_RETENTION_SECONDS);
@@ -354,6 +360,49 @@ impl RecoveryWorker {
             PermanentAction::ClearAndDeleteClientKey,
             "recovery: refunded",
         ).await;
+    }
+
+    /// Fail PENDING authorizations older than 5 minutes that have no inflight
+    /// marker (crashed before the marker was written, or marker cleared by a
+    /// failed cleanup). The bank call may or may not have happened — the
+    /// bank_key is not recoverable here (no inflight row), and no card details
+    /// are stored, so the attempt is abandoned as FAILED: audit row appended,
+    /// linked processing key deleted, active slot freed for a fresh attempt.
+    async fn fail_stale_pending_payments(&self) -> Result<(), GatewayError> {
+        const BATCH: i64 = 100;
+        const STALE_SECONDS: i64 = 300; // 5 minutes, matches list_stuck
+        sweep_batches(
+            || self.repo.list_stale_pending_no_inflight(STALE_SECONDS, BATCH),
+            async move |payment: Payment| {
+                tracing::warn!(
+                    "payment {} stuck in PENDING with no inflight marker (created_at={}); marking FAILED",
+                    payment.id, payment.created_at
+                );
+                match self.repo.complete_payment_operation(
+                    payment.id,
+                    Some(PaymentState::Pending),
+                    PaymentState::Failed,
+                    None,
+                    None,
+                    None,
+                ).await {
+                    Ok(_) => {
+                        if let Err(e) = self.repo.delete_processing_key_for_payment(payment.id).await {
+                            tracing::warn!("payment {} deleting linked processing key failed: {}", payment.id, e);
+                        }
+                    }
+                    Err(e) => {
+                        // State may have moved on (e.g. the original worker
+                        // committed AUTHORIZED just now) — not an error.
+                        tracing::warn!("payment {} marking stale PENDING as FAILED failed: {}", payment.id, e);
+                    }
+                }
+                Ok(())
+            },
+            |payment: &Payment| payment.id,
+            BATCH,
+        )
+        .await
     }
 
     /// Sweep AUTHORIZED payments older than the TTL (default 7 days).

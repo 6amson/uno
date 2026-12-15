@@ -270,13 +270,23 @@ impl PaymentService {
         };
 
         let bank_key = Uuid::new_v4().to_string();
-        if let Err(e) = self
+        // CAS claim: serialize concurrent transitions on this payment before
+        // any bank call. Losing the claim means another transition (any
+        // operation) is already in flight — reject with 409, no bank call.
+        match self
             .repo
-            .claim_inflight_upsert(payment_id, operation, &bank_key, idempotency_key.as_deref())
+            .claim_inflight_cas(payment_id, operation, &bank_key, idempotency_key.as_deref(), from_state)
             .await
         {
-            self.cleanup_reserved_key(idempotency_key.as_deref()).await;
-            return Err(e);
+            Ok(true) => {}
+            Ok(false) => {
+                self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+                return Err(GatewayError::TransitionInProgress(payment_id.to_string()));
+            }
+            Err(e) => {
+                self.cleanup_reserved_key(idempotency_key.as_deref()).await;
+                return Err(e);
+            }
         }
 
         let bank_resp = match call_bank(bank_ref, payment.amount_cents, bank_key).await {

@@ -400,20 +400,24 @@ mod tests {
         let now = Utc::now();
         let old = now - chrono::Duration::days(31);
 
-        for (key, status, started_at) in [
-            ("purge-old-completed", "completed", old),
-            ("purge-recent-completed", "completed", now),
-            ("purge-old-processing", "processing", old),
+        for (key, status, started_at, completed_at) in [
+            ("purge-old-completed", "completed", old, Some(old)),
+            ("purge-recent-completed", "completed", now, Some(now)),
+            // Started long ago but completed recently: retention is from
+            // completion, so this must survive the purge.
+            ("purge-long-processing-recent-complete", "completed", old, Some(now)),
+            ("purge-old-processing", "processing", old, None),
         ] {
             sqlx::query(
                 r#"
-                INSERT INTO idempotency_keys (key, request_hash, response_body, status, started_at)
-                VALUES ($1, 'hash', NULL, $2, $3)
+                INSERT INTO idempotency_keys (key, request_hash, response_body, status, started_at, completed_at)
+                VALUES ($1, 'hash', NULL, $2, $3, $4)
                 "#,
             )
             .bind(key)
             .bind(status)
             .bind(started_at)
+            .bind(completed_at)
             .execute(&pool)
             .await
             .unwrap();
@@ -423,7 +427,97 @@ mod tests {
         assert_eq!(deleted, 1);
         assert!(repo.get_idempotency("purge-old-completed").await.unwrap().is_none());
         assert!(repo.get_idempotency("purge-recent-completed").await.unwrap().is_some());
+        assert!(repo.get_idempotency("purge-long-processing-recent-complete").await.unwrap().is_some());
         assert!(repo.get_idempotency("purge-old-processing").await.unwrap().is_some());
+    }
+
+    #[sqlx::test(migrations = "./src/storage/migrations")]
+    async fn stale_pending_without_inflight_is_listed_and_frees_order_slot(pool: PgPool) {
+        let repo = Repository::new(pool.clone());
+        let (_repo2, _bank, service) = test_service(pool.clone());
+        let old = Utc::now() - chrono::Duration::minutes(10);
+
+        // Stale PENDING with NO inflight row (crashed after insert, before claim)
+        let stale_id = Uuid::new_v4();
+        // Recent PENDING with no inflight row (must be excluded by age)
+        let recent_id = Uuid::new_v4();
+        // Stale PENDING WITH an inflight row (handled by list_stuck, excluded here)
+        let with_inflight_id = Uuid::new_v4();
+        for (id, order_id, created_at) in [
+            (stale_id, "order-stale-pending", old),
+            (recent_id, "order-recent-pending", Utc::now()),
+            (with_inflight_id, "order-pending-inflight", old),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO payments (id, order_id, customer_id, amount_cents, currency, state, bank_reference, last_four, created_at, updated_at)
+                VALUES ($1, $2, 'customer-sp', 1000, 'USD', $3, NULL, '1111', $4, $4)
+                "#,
+            )
+            .bind(id).bind(order_id).bind(PaymentState::Pending).bind(created_at)
+            .execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO inflight (payment_id, started_at, attempt, operation, bank_key) VALUES ($1, $2, 1, 'authorize', 'bank-key-sp')")
+            .bind(with_inflight_id).bind(old).execute(&pool).await.unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO idempotency_keys (key, request_hash, response_body, status, payment_id, order_id, started_at)
+            VALUES ('stale-pending-key', 'hash', NULL, 'processing', $1, 'order-stale-pending', $2)
+            "#,
+        )
+        .bind(stale_id).bind(old).execute(&pool).await.unwrap();
+
+        let stale = repo.list_stale_pending_no_inflight(300, 100).await.unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].id, stale_id);
+
+        // Recovery equivalent: mark FAILED + delete the linked processing key.
+        repo.complete_payment_operation(stale_id, Some(PaymentState::Pending), PaymentState::Failed, None, None, None)
+            .await.unwrap();
+        repo.delete_processing_key_for_payment(stale_id).await.unwrap();
+        assert_eq!(repo.get_payment(stale_id).await.unwrap().unwrap().state, PaymentState::Failed);
+        assert!(repo.get_idempotency("stale-pending-key").await.unwrap().is_none());
+
+        // The order slot is free: a fresh authorize for the same order succeeds.
+        let authorized = service
+            .authorize(
+                "order-stale-pending".to_string(),
+                "customer-sp".to_string(),
+                1000,
+                test_card_token(),
+                Some("key-stale-pending-retry".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized.state, PaymentState::Authorized);
+    }
+
+    #[sqlx::test(migrations = "./src/storage/migrations")]
+    async fn inflight_claim_cas_only_one_transition_wins(pool: PgPool) {
+        let repo = Repository::new(pool.clone());
+        let payment_id = Uuid::new_v4();
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO payments (id, order_id, customer_id, amount_cents, currency, state, bank_reference, last_four, created_at, updated_at, authorized_at)
+            VALUES ($1, 'order-cas-1', 'customer-cas', 1000, 'USD', $2, 'auth_cas_ref', '1111', $3, $3, $3)
+            "#,
+        )
+        .bind(payment_id).bind(PaymentState::Authorized).bind(now)
+        .execute(&pool).await.unwrap();
+
+        // First transition claims the payment.
+        assert!(repo.claim_inflight_cas(payment_id, "capture", "bk-1", None, PaymentState::Authorized).await.unwrap());
+        // A concurrent transition (any operation) loses while the lease is held.
+        assert!(!repo.claim_inflight_cas(payment_id, "void", "bk-2", None, PaymentState::Authorized).await.unwrap());
+        assert!(!repo.claim_inflight_cas(payment_id, "capture", "bk-3", None, PaymentState::Authorized).await.unwrap());
+        // A claim expecting the wrong from-state also loses.
+        assert!(!repo.claim_inflight_cas(payment_id, "refund", "bk-4", None, PaymentState::Captured).await.unwrap());
+
+        // After the lease expires (crashed attempt), a takeover claim wins.
+        sqlx::query("UPDATE inflight SET locked_until = NOW() - interval '1 second' WHERE payment_id = $1")
+            .bind(payment_id).execute(&pool).await.unwrap();
+        assert!(repo.claim_inflight_cas(payment_id, "void", "bk-5", None, PaymentState::Authorized).await.unwrap());
     }
 
     #[sqlx::test(migrations = "./src/storage/migrations")]

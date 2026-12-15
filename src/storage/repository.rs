@@ -192,6 +192,62 @@ impl Repository {
         Ok(())
     }
 
+    /// Compare-and-set inflight claim for capture/void/refund transitions.
+    ///
+    /// Wins only if the payment is still in `expected_from` state AND no
+    /// other transition holds an unexpired inflight lease. This serializes
+    /// concurrent transitions on the same payment *before* any bank call:
+    /// the loser gets `false` (→ 409) without touching the bank, instead of
+    /// both racers calling the bank and the DB optimistic guard only
+    /// rejecting the second commit afterwards. A crashed attempt's claim
+    /// can be taken over once its 60s lease expires (attempt incremented,
+    /// exactly like `claim_inflight_upsert`).
+    pub async fn claim_inflight_cas(
+        &self,
+        id: Uuid,
+        operation: &str,
+        bank_key: &str,
+        client_key: Option<&str>,
+        expected_from: PaymentState,
+    ) -> Result<bool, GatewayError> {
+        let claimed = sqlx::query_scalar::<_, bool>(
+            r#"
+            WITH ins AS (
+                INSERT INTO inflight (payment_id, started_at, attempt, operation, bank_key, client_key, locked_until)
+                SELECT $1, NOW(), 1, $2, $3, $4, NOW() + interval '60 seconds'
+                FROM payments
+                WHERE id = $1 AND state = $5
+                ON CONFLICT (payment_id) DO NOTHING
+                RETURNING payment_id
+            ), upd AS (
+                UPDATE inflight i
+                SET attempt = i.attempt + 1,
+                    started_at = NOW(),
+                    operation = $2,
+                    bank_key = $3,
+                    client_key = $4,
+                    locked_until = NOW() + interval '60 seconds'
+                FROM payments p
+                WHERE i.payment_id = $1
+                  AND p.id = i.payment_id
+                  AND p.state = $5
+                  AND (i.locked_until IS NULL OR i.locked_until < NOW())
+                RETURNING i.payment_id
+            )
+            SELECT EXISTS (SELECT 1 FROM ins) OR EXISTS (SELECT 1 FROM upd)
+            "#,
+        )
+        .bind(id)
+        .bind(operation)
+        .bind(bank_key)
+        .bind(client_key)
+        .bind(expected_from)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        Ok(claimed)
+    }
+
     /// Remove the in-flight marker after a bank call completes.
     pub async fn clear_inflight(&self, id: Uuid) -> Result<(), GatewayError> {
         sqlx::query(
@@ -287,7 +343,7 @@ impl Repository {
             sqlx::query(
                 r#"
                 UPDATE idempotency_keys
-                SET response_body = $2, status = 'completed', payment_id = $3
+                SET response_body = $2, status = 'completed', payment_id = $3, completed_at = NOW()
                 WHERE key = $1 AND status = 'processing'
                 "#,
             )
@@ -391,7 +447,7 @@ impl Repository {
         sqlx::query(
             r#"
             UPDATE idempotency_keys
-            SET response_body = $2, status = 'completed', payment_id = $3
+            SET response_body = $2, status = 'completed', payment_id = $3, completed_at = NOW()
             WHERE key = $1 AND status = 'processing'
             "#,
         )
@@ -454,11 +510,13 @@ impl Repository {
         Ok(())
     }
 
-    /// Purge completed idempotency keys started more than
-    /// `older_than_seconds` ago. Completed keys are otherwise retained
-    /// forever; after purging, the client key may be reused for a new
-    /// logical request. Returns the number of rows deleted.
-    /// `processing` keys are never touched here (recovery reconciles those).
+    /// Purge completed idempotency keys completed more than
+    /// `older_than_seconds` ago (age measured from `completed_at`, falling
+    /// back to `started_at` for legacy rows stamped before migration 0010).
+    /// Completed keys are otherwise retained forever; after purging, the
+    /// client key may be reused for a new logical request. Returns the
+    /// number of rows deleted. `processing` keys are never touched here
+    /// (recovery reconciles those).
     pub async fn purge_completed_idempotency_keys(
         &self,
         older_than_seconds: i64,
@@ -467,7 +525,7 @@ impl Repository {
             r#"
             DELETE FROM idempotency_keys
             WHERE status = 'completed'
-              AND started_at < NOW() - ($1 * interval '1 second')
+              AND COALESCE(completed_at, started_at) < NOW() - ($1 * interval '1 second')
             "#,
         )
         .bind(older_than_seconds)
@@ -490,6 +548,55 @@ impl Repository {
         )
         .bind(id)
         .bind(authorized_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Find PENDING payments older than `older_than_seconds` that have NO
+    /// inflight row, in batches. These are authorizations that crashed before
+    /// the inflight marker was written (or whose marker was cleared by a
+    /// failed cleanup) — `list_stuck` cannot see them. Recovery marks them
+    /// FAILED so they stop squatting on the one-active-payment-per-order slot.
+    pub async fn list_stale_pending_no_inflight(
+        &self,
+        older_than_seconds: i64,
+        limit: i64,
+    ) -> Result<Vec<Payment>, GatewayError> {
+        let rows = sqlx::query_as::<_, Payment>(
+            r#"
+            SELECT id, order_id, customer_id, amount_cents, currency, state,
+                   bank_reference, last_four, created_at, updated_at, authorized_at
+            FROM payments p
+            WHERE p.state = 'PENDING'
+              AND p.created_at < NOW() - ($1 * interval '1 second')
+              AND NOT EXISTS (
+                  SELECT 1 FROM inflight i WHERE i.payment_id = p.id
+              )
+            ORDER BY p.created_at ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(older_than_seconds)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| GatewayError::Storage(e.to_string()))?;
+        Ok(rows)
+    }
+
+    /// Delete a still-`processing` idempotency key linked to a payment
+    /// (used when recovery fails a stale PENDING attempt with no inflight
+    /// row to carry the client key).
+    pub async fn delete_processing_key_for_payment(
+        &self,
+        payment_id: Uuid,
+    ) -> Result<(), GatewayError> {
+        sqlx::query(
+            "DELETE FROM idempotency_keys WHERE payment_id = $1 AND status = 'processing'",
+        )
+        .bind(payment_id)
         .execute(&self.pool)
         .await
         .map_err(|e| GatewayError::Storage(e.to_string()))?;

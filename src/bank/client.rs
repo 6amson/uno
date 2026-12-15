@@ -191,14 +191,12 @@ impl BankClient {
                 }
                 Err(e) if e.is_timeout() => {
                     last_err = Some(BankError::Timeout);
-                    let backoff = Duration::from_millis(100 * (2u64.pow(attempt)));
-                    tokio::time::sleep(backoff).await;
+                    tokio::time::sleep(Self::backoff_delay(attempt)).await;
                     continue;
                 }
                 Err(e) if e.is_connect() => {
                     last_err = Some(BankError::Transient(format!("connect: {}", e)));
-                    let backoff = Duration::from_millis(100 * (2u64.pow(attempt)));
-                    tokio::time::sleep(backoff).await;
+                    tokio::time::sleep(Self::backoff_delay(attempt)).await;
                     continue;
                 }
                 Err(e) => {

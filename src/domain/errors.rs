@@ -10,6 +10,8 @@ pub enum GatewayError {
     IdempotencyConflict,
     #[error("active payment already exists for order: {0}")]
     DuplicateActivePayment(String),
+    #[error("another transition is already in progress for payment: {0}")]
+    TransitionInProgress(String),
     #[error("bank error: {0}")]
     Bank(String),
     #[error("storage error: {0}")]
